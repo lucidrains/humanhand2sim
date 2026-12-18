@@ -1,0 +1,25 @@
+{% extends "bimanual_shadow.xml.j2" %}
+
+{% block extra_assets %}
+    <material name="table_wood" specular="0.25" shininess="0.20" rgba="0.58 0.45 0.32 1"/>
+    <material name="bin_slate" specular="0.30" shininess="0.25" rgba="0.22 0.28 0.36 1"/>
+    <material name="obj_coral" specular="0.45" shininess="0.35" rgba="0.85 0.36 0.22 1"/>
+    <material name="obj_teal" specular="0.45" shininess="0.35" rgba="0.14 0.56 0.48 1"/>
+{% endblock %}
+
+{% block scene %}
+    <body name="workspace_table" pos="0 0.05 0.01">
+      <geom name="table_top" type="box" size="0.30 0.14 0.010" material="table_wood" contype="2" conaffinity="3"/>
+      <geom name="bin_left" type="box" pos="-0.16 0.04 0.014" size="0.055 0.055 0.004" material="bin_slate" contype="2" conaffinity="3"/>
+      <geom name="bin_right" type="box" pos="0.16 0.04 0.014" size="0.055 0.055 0.004" material="bin_slate" contype="2" conaffinity="3"/>
+    </body>
+    {% for obj in objects | default([
+      {'name': 'cube_0', 'pos': '-0.05 0.03 0.038', 'size': '0.016 0.016 0.016', 'material': 'obj_coral'},
+      {'name': 'cube_1', 'pos': ' 0.05 0.03 0.038', 'size': '0.016 0.016 0.016', 'material': 'obj_teal'}
+    ]) %}
+    <body name="{{ obj.name }}" pos="{{ obj.pos }}">
+      <freejoint name="fj_{{ obj.name }}"/>
+      <geom name="g_{{ obj.name }}" type="box" size="{{ obj.size }}" material="{{ obj.material }}" mass="0.045" contype="2" conaffinity="3" friction="1.1 0.05 0.05"/>
+    </body>
+    {% endfor %}
+{% endblock %}

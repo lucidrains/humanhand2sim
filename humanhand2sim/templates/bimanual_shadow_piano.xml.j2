@@ -1,0 +1,30 @@
+{% extends "bimanual_shadow.xml.j2" %}
+
+{% block extra_assets %}
+    <material name="ebony_gloss" specular="0.75" shininess="0.70" rgba="0.04 0.04 0.05 1"/>
+    <material name="ebony_key" specular="0.45" shininess="0.35" rgba="0.09 0.09 0.11 1"/>
+    <material name="ivory_key" specular="0.35" shininess="0.28" rgba="0.97 0.96 0.93 1"/>
+    <material name="brass" specular="0.85" shininess="0.75" rgba="0.82 0.66 0.28 1"/>
+{% endblock %}
+
+{% block scene %}
+    <body name="piano_frame" pos="{{ piano_pos }}" quat="{{ piano_quat }}">
+      <geom name="piano_chassis" type="box" pos="0 0.068 0.005" size="0.275 0.076 0.005" material="ebony_gloss" contype="0" conaffinity="0"/>
+      <geom name="piano_backrail" type="box" pos="0 0.136 0.036" size="0.275 0.016 0.031" material="ebony_gloss" contype="0" conaffinity="0"/>
+      <geom name="piano_cheek_L" type="box" pos="-0.270 0.068 0.025" size="0.010 0.076 0.020" material="ebony_gloss" contype="0" conaffinity="0"/>
+      <geom name="piano_cheek_R" type="box" pos=" 0.270 0.068 0.025" size="0.010 0.076 0.020" material="ebony_gloss" contype="0" conaffinity="0"/>
+      <geom name="piano_brass" type="box" pos="0 0.119 0.048" size="0.042 0.001 0.004" material="brass" contype="0" conaffinity="0"/>
+      {% for key in keys %}
+      <body name="key_{{ key.idx }}" pos="{{ '%.5f %.5f %.5f'|format(key.x, key.y, key.z) }}">
+        <joint name="jk_{{ key.idx }}" type="hinge" axis="1 0 0" pos="0 {{ '%.4f'|format(key.half_len) }} 0" range="0 0.16" limited="true" stiffness="{{ '%.5f'|format(key.stiffness) }}" springref="{{ key.spring_ref }}" damping="{{ '%.5f'|format(key.damping) }}"/>
+        <geom name="gk_vis_{{ key.idx }}" type="box" size="{{ '%.4f %.4f'|format(key.half_width, key.half_len) }} 0.0080" material="{{ key.material }}" group="0" contype="0" conaffinity="0" mass="0.001"/>
+        {% if key.is_black %}
+        <geom name="gk_col_{{ key.idx }}" type="capsule" fromto="0.0 -0.024 0.0024 0.0 0.026 0.0024" size="0.0056" rgba="0 0 0 0" group="3" contype="2" conaffinity="1" mass="0.024" friction="1.0 0.04 0.04"/>
+        {% else %}
+        <geom name="gk_colL_{{ key.idx }}" type="capsule" fromto="-0.0022 -0.044 0.0015 -0.0022 -0.018 0.0015" size="0.0065" rgba="0 0 0 0" group="3" contype="2" conaffinity="1" mass="0.017" friction="1.0 0.04 0.04"/>
+        <geom name="gk_colR_{{ key.idx }}" type="capsule" fromto=" 0.0022 -0.044 0.0015  0.0022 -0.018 0.0015" size="0.0065" rgba="0 0 0 0" group="3" contype="2" conaffinity="1" mass="0.017" friction="1.0 0.04 0.04"/>
+        {% endif %}
+      </body>
+      {% endfor %}
+    </body>
+{% endblock %}

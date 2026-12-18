@@ -1,0 +1,34 @@
+<mujoco model="{{ model_name }}">
+  <compiler angle="radian" meshdir="{{ mesh_dir }}" autolimits="true"/>
+  <option integrator="Euler" timestep="{{ '%.4f'|format(sim_dt) }}" solver="Newton" cone="pyramidal" iterations="20" ls_iterations="10"/>
+  <visual>
+    <headlight diffuse="0.68 0.67 0.65" ambient="0.32 0.32 0.34" specular="0.40 0.40 0.40"/>
+    <quality shadowsize="2048"/>
+  </visual>
+  <asset>
+    <texture type="2d" name="studio_floor" builtin="checker" mark="edge" rgb1="0.15 0.16 0.18" rgb2="0.12 0.13 0.15" markrgb="0.22 0.23 0.25" width="300" height="300"/>
+    <material name="studio_floor" texture="studio_floor" texuniform="true" texrepeat="6 6" reflectance="0.10"/>
+    <material name="shadow_black" specular="0.55" shininess="0.35" rgba="0.15 0.16 0.18 1"/>
+    <material name="shadow_gray" specular="0.18" shininess="0.25" rgba="0.72 0.73 0.76 1"/>
+    <material name="shadow_metallic" specular="0.85" shininess="0.65" rgba="0.88 0.90 0.93 1"/>
+    {% block extra_assets %}{% endblock %}
+    {% for mesh in meshes %}
+    <mesh name="{{ mesh.name }}" file="{{ mesh.file }}" scale="{{ mesh.scale }}"/>
+    {% endfor %}
+  </asset>
+  <worldbody>
+    <light pos="0.0 -0.25 0.85" dir="0 0.28 -1" diffuse="0.88 0.86 0.82" castshadow="true"/>
+    <light pos="-0.40 -0.10 0.60" dir="0.45 0.10 -1" diffuse="0.32 0.35 0.40" castshadow="false"/>
+    <light pos=" 0.40 -0.10 0.60" dir="-0.45 0.10 -1" diffuse="0.28 0.30 0.34" castshadow="false"/>
+    <camera name="cam_top" pos="{{ cam_top_pos }}" xyaxes="{{ cam_top_xyaxes }}" fovy="52"/>
+    <camera name="cam_hero" pos="{{ cam_hero_pos }}" xyaxes="{{ cam_hero_xyaxes }}" fovy="45"/>
+    <geom name="floor" type="plane" size="2 2 0.1" material="studio_floor" contype="0" conaffinity="0"/>
+    {% block scene %}{% endblock %}
+    {{ lh_body }}{{ rh_body }}
+  </worldbody>
+  <actuator>
+    {% for act in actuators %}
+    <position name="{{ act.name }}" joint="{{ act.joint }}" kp="{{ '%.3f'|format(act.kp) }}" ctrlrange="{{ act.ctrlrange }}"/>
+    {% endfor %}
+  </actuator>
+</mujoco>

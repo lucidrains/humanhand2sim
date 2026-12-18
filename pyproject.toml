@@ -1,0 +1,99 @@
+[project]
+name = "humanhand2sim"
+version = "0.0.1"
+description = "Implementation of HumanHand2Sim"
+authors = [
+    { name = "Phil Wang", email = "lucidrains@gmail.com" }
+]
+readme = "README.md"
+requires-python = ">= 3.10"
+license = { file = "LICENSE" }
+keywords = [
+    'artificial intelligence',
+    'deep learning',
+    'dexterity',
+    'robotics',
+    'sim-to-real'
+]
+
+classifiers = [
+    'Development Status :: 4 - Beta',
+    'Intended Audience :: Developers',
+    'Topic :: Scientific/Engineering :: Artificial Intelligence',
+    'License :: OSI Approved :: MIT License',
+    'Programming Language :: Python :: 3.10',
+]
+
+dependencies = [
+    "einops>=0.8.1",
+    "einx>=0.3.0",
+    "jinja2>=3.1",
+    "mediapipe",
+    "mlx",
+    "mujoco",
+    "mujoco-warp-lucidrains-fork[mlx]",
+    "numpy",
+    "opencv-python-headless",
+    "pydantic-ai-slim[openai,huggingface]",
+    "supermimic-pytorch",
+    "torch>=2.5",
+    "torch-einops-utils>=0.2.10",
+    "x-mlps-pytorch",
+    "x-ppo",
+]
+
+[project.urls]
+Homepage = "https://pypi.org/project/humanhand2sim/"
+Repository = "https://github.com/lucidrains/humanhand2sim"
+
+[project.optional-dependencies]
+audio = [
+    "librosa",
+]
+examples = [
+    "fire",
+    "imageio",
+    "imageio-ffmpeg",
+    "librosa",
+    "matplotlib",
+    "pillow",
+    "seaborn",
+]
+test = [
+    "librosa",
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+testpaths = [
+    "tests"
+]
+pythonpath = [
+    "."
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.rye]
+managed = true
+dev-dependencies = []
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build]
+include = [
+    "humanhand2sim",
+    "humanhand2sim/templates/*.xml.j2",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+]
+exclude = [
+    "assets",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["humanhand2sim"]
