@@ -30,7 +30,7 @@ dependencies = [
     "jinja2>=3.1",
     "mediapipe",
     "mlx",
-    "mujoco",
+    "mujoco>=3.12,<4",
     "mujoco-warp-lucidrains-fork[mlx]",
     "numpy",
     "opencv-python-headless",

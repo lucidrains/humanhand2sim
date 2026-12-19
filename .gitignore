@@ -1,7 +1,8 @@
 *.sh
-assets/
+assets/shadow_hand/
 data/
 outputs/
+outputs_violin/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

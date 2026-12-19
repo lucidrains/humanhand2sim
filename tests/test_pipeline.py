@@ -280,6 +280,42 @@ def test_bimanual_real_video_human2sim_and_audio_extension(piano_capture):
     silent_eval = judge.evaluate_audio(torch.zeros_like(audio_ideal))
     assert silent_eval.similarity == 0. and silent_eval.error_count == len(piano_capture.extracted_events)
 
+def test_piano_anti_cheat_hammer_escapement_and_hover_silence(shadow_model):
+    # 1. Hovering fingers above the keyboard produces zero key presses and exact silence
+    data = mujoco.MjData(shadow_model)
+    ctrl_hover = zeros(N_HAND_DOFS)
+    ctrl_hover[2] = 0.045
+    ctrl_hover[22] = 0.045
+    data.qpos[HAND_DOF_START:] = to_numpy(ctrl_hover)
+    mujoco.mj_forward(shadow_model, data)
+    angles_hover = []
+    for _ in range(30):
+        data.ctrl[:] = to_numpy(ctrl_hover)
+        mujoco.mj_step(shadow_model, data, nstep = SUBSTEPS)
+        angles_hover.append(to_tensor(data.qpos[:N_KEYS]))
+    angles_hover_t = stack(angles_hover)
+    assert angles_hover_t.max().item() < KEY_PRESS_THRESH
+    assert synthesize_piano_audio(angles_hover_t).abs().max().item() == 0.
+
+    # 2. Ultra-slow silent key creep (0 -> 0.08 rad over 1.0 s) fails hammer escapement -> ZERO sound & ZERO detected onsets
+    from humanhand2sim.humanhand2sim import extract_key_presses
+    angles_creep = zeros((80, N_KEYS))
+    angles_creep[5:55, 20] = linspace(0., 0.08, 50)
+    angles_creep[55:65, 20] = 0.08
+    assert len(extract_key_presses(angles_creep)) == 0
+    assert synthesize_piano_audio(angles_creep).abs().max().item() == 0.
+
+    # 3. Same peak_ang (0.075 rad) struck softly vs briskly -> brisk strike is louder strictly from strike velocity dq_key
+    angles_dyn = zeros((120, N_KEYS))
+    angles_dyn[5:10, 20] = linspace(0., 0.075, 5)
+    angles_dyn[10:30, 20] = 0.075
+    angles_dyn[60:85, 20] = 0.075
+    wav_dyn = synthesize_piano_audio(angles_dyn)
+    half = len(wav_dyn) // 2
+    rms_soft = wav_dyn[:half].square().mean().sqrt().item()
+    rms_brisk = wav_dyn[half:].square().mean().sqrt().item()
+    assert rms_brisk > rms_soft * 1.4
+
 def test_shadow_sysid_exact_timestamp_alignment(piano_capture):
     env = ShadowRealRobotEnv(piano_capture.extracted_events, total_steps = 160, seed = 42)
     report = env.evaluate(open_loop(piano_capture.a_retarget), piano_capture.a_retarget[0], 'Align')

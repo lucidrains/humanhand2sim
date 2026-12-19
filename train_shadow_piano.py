@@ -11,7 +11,7 @@
 #     "matplotlib",
 #     "mediapipe",
 #     "mlx",
-#     "mujoco",
+#     "mujoco>=3.12,<4",
 #     "mujoco-warp-lucidrains-fork[mlx]",
 #     "numpy",
 #     "opencv-python-headless",
@@ -31,19 +31,15 @@ from __future__ import annotations
 import copy
 import json
 import shutil
-import tempfile
 import time
 from pathlib import Path
 
 import cv2
 import fire
-import imageio
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import numpy as np
 import seaborn as sns
-from PIL import Image, ImageDraw
 
 import torch
 from torch import zeros
@@ -62,9 +58,6 @@ from humanhand2sim.humanhand2sim import (
     CTRL_DT,
     IS_BLACK,
     MIDDLE_C_KEY_IDX,
-    MP_TIP_IDS,
-    N_FINGERS,
-    N_FINGERS_TOTAL,
     N_KEYS,
     NOTE_NAMES,
     BimanualSchedule,
@@ -76,9 +69,6 @@ from humanhand2sim.humanhand2sim import (
     exists,
     format_models_table,
     measure_sim_vs_real_gap,
-    run_quiet,
-    to_numpy,
-    to_tensor,
     train_bc,
     train_ppo
 )
@@ -87,15 +77,20 @@ from humanhand2sim.audio import (
     run_piano_human2sim,
     synthesize_piano_audio
 )
+from humanhand2sim.viz import (
+    crop_resize,
+    draw_mediapipe_hands,
+    log_eval_row,
+    pack_eval_row,
+    plot_audio_and_sysid,
+    plot_main_and_ablations,
+    save_3panel_human2sim,
+    save_fig,
+    save_sync_video
+)
 
 # constants
 
-MP_HAND_BONES = (
-    (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
-    (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16),
-    (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)
-)
-FINGER_COLORS = ((245, 85, 85), (250, 180, 55), (70, 225, 120), (75, 180, 250), (215, 105, 250))
 CQT_YTICKS = (0, 5, 12, 20, 27, 32, 36)
 
 # stage & ablation schedules
@@ -179,70 +174,6 @@ def ideal_key_angles(events, total_steps, press_angle = 0.095):
         angles[ev.start_step : min(total_steps, ev.start_step + ev.hold_steps), ev.note_idx] = press_angle
     return angles
 
-def pack_row(name, stage, sim_eval, report, sound):
-    score = report.score_eval
-    return dict(
-        name = name,
-        stage = stage,
-        sim_wrong = sim_eval.score_eval.wrong_notes if exists(sim_eval) else None,
-        real_wrong = score.wrong_notes,
-        real_hit = score.hit_notes,
-        real_missed = score.missed_notes,
-        real_extra = score.extra_notes,
-        real_f1 = round(score.f1_score, 4),
-        audio_wrong = sound.error_count,
-        audio_hit = sound.metrics['hit_notes'],
-        audio_missed = sound.metrics['missed_notes'],
-        audio_extra = sound.metrics['extra_notes'],
-        audio_f1 = round(sound.f1, 4),
-        audio_cqt_sim = round(sound.similarity, 4),
-        audio_chroma_sim = round(sound.metrics['chroma_sim'], 4)
-    )
-
-def log_test(tag, num_notes, sim_eval, report, sound, gap = None):
-    sim_str = f'Sim={sim_eval.score_eval.wrong_notes:3d}' if exists(sim_eval) else 'Sim=  -'
-    gap_str = f" | gap(hand={gap['hand_rmse']:.4f}, key={gap['key_rmse'] * 1000.:.1f}mrad)" if exists(gap) else ''
-    print(
-        f"  {tag:<20s} | {sim_str} | AUDIO wrong={sound.error_count:3d} "
-        f"(hit={sound.metrics['hit_notes']}/{num_notes}, CQT={sound.similarity * 100:5.1f}%, "
-        f"chroma={sound.metrics['chroma_sim'] * 100:5.1f}%) "
-        f"| KEYS wrong={report.score_eval.wrong_notes:3d}{gap_str}",
-        flush = True
-    )
-
-# plotting & muxed video export
-
-def save_fig(fig, path, dpi = 160):
-    path = Path(path)
-    path.parent.mkdir(parents = True, exist_ok = True)
-    fig.savefig(path, dpi = dpi)
-    plt.close(fig)
-    return path
-
-def mux_video_audio(frames_rgb, audio_wav, out_mp4, fps):
-    out_mp4 = Path(out_mp4)
-    out_mp4.parent.mkdir(parents = True, exist_ok = True)
-    if not exists(audio_wav) or not Path(audio_wav).exists():
-        imageio.mimsave(str(out_mp4), frames_rgb, fps = fps)
-        return out_mp4
-
-    with tempfile.NamedTemporaryFile(suffix = '.mp4', delete = False) as tmp:
-        tmp_path = Path(tmp.name)
-    try:
-        imageio.mimsave(str(tmp_path), frames_rgb, fps = fps)
-        run_quiet([
-            'ffmpeg', '-y', '-i', str(tmp_path),
-            '-t', f'{len(frames_rgb) / fps:.3f}', '-i', str(audio_wav),
-            '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-shortest', str(out_mp4)
-        ])
-    finally:
-        tmp_path.unlink(missing_ok = True)
-    return out_mp4
-
-def crop_resize(rgb, box, width, height):
-    x0, y0, x1, y1 = box
-    return cv2.resize(rgb[y0:y1, x0:x1], (width, height), interpolation = cv2.INTER_AREA)
-
 def draw_mediapipe_overlay(rgb, lh_lm, rh_lm, kb, width, height):
     x0, y0, x1, y1 = kb.crop_box
     img = crop_resize(rgb, kb.crop_box, width, height).copy()
@@ -258,197 +189,14 @@ def draw_mediapipe_overlay(rgb, lh_lm, rh_lm, kb, width, height):
         v = int(round((kb.key_v_px[key_idx].item() - y0) * sy))
         cv2.circle(img, (u, v), 2, (240, 85, 210) if IS_BLACK[key_idx].item() else (70, 215, 245), -1)
 
-    for lm_t, bone_col in ((lh_lm, (150, 240, 255)), (rh_lm, (255, 255, 255))):
-        lm = to_numpy(lm_t)
-        pts = [(int(round((lm[j, 0] - x0) * sx)), int(round((lm[j, 1] - y0) * sy))) for j in range(len(lm))]
-        for a, b in MP_HAND_BONES:
-            cv2.line(img, pts[a], pts[b], bone_col, 1, cv2.LINE_AA)
-        for idx, tip in enumerate(MP_TIP_IDS):
-            cv2.circle(img, pts[tip], 4, FINGER_COLORS[idx], -1, cv2.LINE_AA)
-    return img
+    return draw_mediapipe_hands(img, lh_lm, rh_lm, kb.crop_box, width, height)
 
-def label_frame(rgb, text, box_w, fill):
-    img = Image.fromarray(rgb)
-    draw = ImageDraw.Draw(img)
-    draw.rectangle((8, 8, box_w, 28), fill = fill)
-    draw.text((14, 12), text, fill = (242, 237, 227))
-    return np.asarray(img)
-
-def save_human2sim_visuals(frames_rgb, lh_lm, rh_lm, kb, rgb_top, metrics, out_dir, audio_wav = None, snap_step = 156):
-    out_dir = Path(out_dir)
-    n_vid = min(len(rgb_top), len(frames_rgb) // 2)
-    h, w = rgb_top.shape[1:3]
-    s25 = min(max(0, snap_step // 2), n_vid - 1)
-    s50 = s25 * 2
-
-    panels = (
-        (crop_resize(frames_rgb[s50], kb.crop_box, w, h), '01  Real Human Piano Video'),
-        (
-            draw_mediapipe_overlay(frames_rgb[s50], lh_lm[s50], rh_lm[s50], kb, w, h),
-            f"02  MediaPipe + 88-Key (NCC {metrics['kb_ncc']:.2f})"
-        ),
-        (rgb_top[s25], '03  Bimanual Shadow Hands (MuJoCo Warp)')
-    )
-    fig, axes = plt.subplots(1, 3, figsize = (13.2, 4.0), facecolor = '#141414')
-    for ax, (img, title) in zip(axes, panels):
-        ax.imshow(img)
-        ax.axis('off')
-        ax.set_title(title, color = '#F2EDE3', fontsize = 10., fontweight = 'bold', loc = 'left')
-    fig.tight_layout()
-    png_path = save_fig(fig, out_dir / 'fig1_human2sim_pipeline.png')
-
-    div = np.full((h, 8, 3), 24, dtype = np.uint8)
-    frames = [
-        np.concatenate((
-            crop_resize(frames_rgb[i * 2], kb.crop_box, w, h),
-            div,
-            draw_mediapipe_overlay(frames_rgb[i * 2], lh_lm[i * 2], rh_lm[i * 2], kb, w, h),
-            div,
-            rgb_top[i]
-        ), axis = 1)
-        for i in range(n_vid)
+def pack_piano_param_bars(p):
+    return [
+        p.piano_dx * 100., p.piano_dy * 100., p.piano_dz * 100.,
+        p.key_stiffness_scale, p.wrist_kp_scale, p.finger_kp_scale,
+        *(b * 10. for b in p.finger_bias)
     ]
-    mp4_path = mux_video_audio(frames, audio_wav, out_dir / 'real_human2sim_3panel_audio.mp4', fps = int(round(0.5 / CTRL_DT)))
-    return png_path, mp4_path
-
-def save_sync_video(rgb_real, rgb_sim, out_path, audio_wav = None):
-    div = np.full((rgb_real.shape[1], 16, 3), 24, dtype = np.uint8)
-    frames = [
-        np.concatenate((
-            label_frame(rgb_real[i], 'Real Shadow Hands (T05)', 178, (20, 20, 20)),
-            div,
-            label_frame(rgb_sim[i], 'Calibrated Sim | In Sync', 194, (27, 107, 93))
-        ), axis = 1)
-        for i in range(min(len(rgb_real), len(rgb_sim)))
-    ]
-    return mux_video_audio(frames, audio_wav, out_path, fps = int(round(0.5 / CTRL_DT)))
-
-def plot_main_and_ablations(main_tests, ablations, n_notes, duration_s, ideal_cqt_sim, out_path):
-    with sns.axes_style('whitegrid'):
-        fig, (ax_main, ax_abl) = plt.subplots(1, 2, figsize = (13.0, 4.8), gridspec_kw = dict(width_ratios = [1.35, 1.0]))
-        names = [r['name'] for r in main_tests]
-        xs = list(range(len(main_tests)))
-        audio_wrong = [r['audio_wrong'] for r in main_tests]
-        key_wrong = [r['real_wrong'] for r in main_tests]
-        sim_wrong = [r['sim_wrong'] for r in main_tests]
-        cqt_pct = [r['audio_cqt_sim'] * 100. for r in main_tests]
-
-        l_sim, = ax_main.plot(xs, sim_wrong, color = '#8c857b', ls = ':', lw = 1.6, marker = 's', label = 'In-sim wrong')
-        l_key, = ax_main.plot(xs, key_wrong, color = '#3d5a80', ls = '--', lw = 1.8, marker = '^', label = 'Real wrong (keys)')
-        l_aud, = ax_main.plot(xs, audio_wrong, color = '#1b6b5d', lw = 2.6, marker = 'o', ms = 7.5, label = 'Real wrong (audio)')
-        for x, v in zip(xs, audio_wrong):
-            ax_main.annotate(
-                f'{v}', (x, v), xytext = (0, 8), textcoords = 'offset points',
-                ha = 'center', fontweight = 'bold', color = '#1b6b5d'
-            )
-
-        ax_cqt = ax_main.twinx()
-        ax_cqt.grid(False)
-        l_cqt, = ax_cqt.plot(xs, cqt_pct, color = '#d95d2b', ls = '-.', lw = 2.0, marker = 'D', label = 'Audio CQT match (%)')
-        ax_cqt.axhline(ideal_cqt_sim * 100., color = '#d95d2b', ls = ':', lw = 1., alpha = 0.6)
-        ax_cqt.set(ylabel = 'Audio CQT Similarity (%)', ylim = (0, 108))
-        ax_cqt.yaxis.label.set_color('#d95d2b')
-
-        ax_main.set(
-            title = 'Bimanual Shadow Hands — Recursive Sim-to-Real',
-            xlabel = f'Real-robot test ({n_notes} notes · {duration_s:.1f}s)',
-            ylabel = 'Wrong notes (missed + extra)',
-            xticks = xs, xticklabels = names, ylim = (-4, max(max(audio_wrong), max(key_wrong)) * 1.28 + 5)
-        )
-        lines = [l_aud, l_key, l_sim, l_cqt]
-        ax_main.legend(lines, [l.get_label() for l in lines], loc = 'center right', fontsize = 7.8)
-
-        ab_rows = (
-            ('Scratch', ablations['rl_from_scratch'], '#b83a3a'),
-            ('BC (T01)', main_tests[0], '#c9932b'),
-            ('No DR', ablations['rl_no_dr'], '#d95d2b'),
-            ('Static Sim', ablations['static_sim_rl'], '#3d5a80'),
-            ('Full (T05)', main_tests[-1], '#1b6b5d')
-        )
-        ab_names = [r[0] for r in ab_rows]
-        ab_vals = [r[1]['audio_wrong'] for r in ab_rows]
-        sns.barplot(x = ab_names, y = ab_vals, hue = ab_names, palette = [r[2] for r in ab_rows], legend = False, ax = ax_abl)
-        for cont, (_, row, _) in zip(ax_abl.containers, ab_rows):
-            tag = f"{row['audio_wrong']}\n({row['audio_cqt_sim'] * 100:.0f}%)"
-            ax_abl.bar_label(cont, labels = [tag], padding = 3, fontsize = 8.4)
-        ax_abl.set(
-            title = 'Ablations — Audio Wrong & Match (%)',
-            ylabel = 'Audio wrong notes',
-            ylim = (0, max(ab_vals) * 1.25 + 5)
-        )
-
-        sns.despine(fig = fig)
-        fig.tight_layout()
-        return save_fig(fig, out_path)
-
-def plot_audio_and_sysid(
-    sysid_trace, true_params, est_params, cqt_real, sound_t01, sound_t05, out_path, cqt_gain = 12., max_steps = 720
-):
-    def pack_bars(p):
-        return [
-            p.piano_dx * 100., p.piano_dy * 100., p.piano_dz * 100.,
-            p.key_stiffness_scale, p.wrist_kp_scale, p.finger_kp_scale,
-            *(b * 10. for b in p.finger_bias)
-        ]
-
-    with sns.axes_style('whitegrid'):
-        fig = plt.figure(figsize = (13.0, 9.0))
-        grid = fig.add_gridspec(4, 2, height_ratios = [1.1, 0.8, 0.8, 0.8], hspace = 0.45, wspace = 0.25)
-
-        ax_gap = fig.add_subplot(grid[0, 0])
-        stages = [r['stage'] for r in sysid_trace]
-        sns.lineplot(x = stages, y = [r['hand_rmse'] * 1000. for r in sysid_trace], marker = 'o', color = '#1b6b5d', ax = ax_gap)
-        ax_gap.set(title = 'A. Real-vs-Sim Discrepancy', ylabel = 'Hand RMSE (×1e-3)')
-        ax_gap_r = ax_gap.twinx()
-        ax_gap_r.grid(False)
-        key_mrad = [r['key_rmse'] * 1000. for r in sysid_trace]
-        sns.lineplot(x = stages, y = key_mrad, marker = 's', ls = '--', color = '#d95d2b', ax = ax_gap_r)
-        ax_gap_r.set(ylabel = 'Key RMSE (mrad)')
-
-        ax_id = fig.add_subplot(grid[0, 1])
-        pnames = [
-            'dx', 'dy', 'dz', 'k_st', 'w_kp', 'f_kp',
-            *(f'L{i}' for i in range(N_FINGERS)), *(f'R{i}' for i in range(N_FINGERS))
-        ]
-        series = (
-            ('Nominal', [0., 0., 0., 1., 1., 1., *([0.] * N_FINGERS_TOTAL)], '#c8c0b0'),
-            ('SysID (T05)', pack_bars(est_params), '#1b6b5d'),
-            ('Hidden Real', pack_bars(true_params), '#d95d2b')
-        )
-        bar_data = dict(
-            param = [n for _, _, _ in series for n in pnames],
-            val = [v for _, vals, _ in series for v in vals],
-            group = [lbl for lbl, vals, _ in series for _ in vals]
-        )
-        sns.barplot(data = bar_data, x = 'param', y = 'val', hue = 'group', palette = {l: c for l, _, c in series}, ax = ax_id)
-        ax_id.set(title = 'B. GPU SysID Audit (cm / scale / rad×10)', xlabel = '', ylabel = '')
-        ax_id.tick_params(axis = 'x', labelsize = 6.8)
-        ax_id.legend(title = None, fontsize = 7.4)
-
-        cqts = (to_tensor(cqt_real), to_tensor(sound_t01.artifacts['cqt_robot']), to_tensor(sound_t05.artifacts['cqt_robot']))
-        t_show = min(max_steps, *(c.shape[1] for c in cqts))
-        titles = (
-            'C1. Real Human Pianist Audio (E2–E5 CQT)',
-            f'C2. Shadow Hands T01 (BC) — Match {sound_t01.similarity * 100:.1f}% · Wrong {sound_t01.error_count}',
-            f'C3. Shadow Hands T05 (Sim-to-Real) — Match {sound_t05.similarity * 100:.1f}% · Wrong {sound_t05.error_count}'
-        )
-        for row_idx, (cqt, title) in enumerate(zip(cqts, titles), start = 1):
-            ax = fig.add_subplot(grid[row_idx, :])
-            spec = torch.log1p(cqt_gain * cqt[:, :t_show])
-            vmax = max(1., torch.quantile(spec.reshape(-1), 0.995).item() if spec.max().item() > 0 else 1.)
-            sns.heatmap(to_numpy(spec), cmap = 'magma', vmin = 0., vmax = vmax, cbar = False, xticklabels = False, ax = ax)
-            ax.invert_yaxis()
-            ax.axhline(MIDDLE_C_KEY_IDX, color = '#50e3c2', ls = '--', lw = 0.75, alpha = 0.65)
-            ax.set_yticks([y + 0.5 for y in CQT_YTICKS])
-            ax.set_yticklabels([NOTE_NAMES[i] for i in CQT_YTICKS], fontsize = 7.6, rotation = 0)
-            ax.set(title = title, ylabel = 'Pitch')
-            if row_idx == len(cqts):
-                xticks = list(range(0, t_show, max(1, int(round(2. / CTRL_DT)))))
-                ax.set_xticks(xticks)
-                ax.set_xticklabels([f'{t * CTRL_DT:.0f}' for t in xticks], fontsize = 8., rotation = 0)
-                ax.set_xlabel('Time (s)')
-
-        return save_fig(fig, out_path)
 
 def plot_supermimic_comparison(results, out_path, stage2_stop_frac = 0.65, stage3_stop_frac = 0.60):
     with sns.axes_style('whitegrid'):
@@ -616,7 +364,7 @@ def train(
     stage1 = cached('stage1_t01.pt', run_stage1)
     policy.load_state_dict(stage1['weights'])
     bc_weights = copy.deepcopy(policy.state_dict())
-    log_test('T01 [Imitation/BC]', num_notes, stage1['sim_eval'], stage1['report'], stage1['sound'])
+    log_eval_row('T01 [Imitation/BC]', num_notes, stage1['sim_eval'], stage1['report'], stage1['sound'])
 
     # stage 2: parallel Metal GPU RL + DR (T02)
 
@@ -636,7 +384,7 @@ def train(
     stage2 = cached('stage2_t02.pt', run_stage2)
     policy.load_state_dict(stage2['weights'])
     t02_weights = copy.deepcopy(policy.state_dict())
-    log_test('T02 [RL + DR]', num_notes, stage2['sim_eval'], stage2['report'], stage2['sound'], stage2['gap'])
+    log_eval_row('T02 [RL + DR]', num_notes, stage2['sim_eval'], stage2['report'], stage2['sound'], stage2['gap'])
 
     # stage 3: recursive Real-to-Sim (T03 -> T05)
 
@@ -647,8 +395,8 @@ def train(
     last_sound = stage2['sound']
     last_gap = stage2['gap']
     main_tests = [
-        pack_row('T01', 'retargeting', stage1['sim_eval'], stage1['report'], stage1['sound']),
-        pack_row('T02', 'RL + DR', stage2['sim_eval'], stage2['report'], stage2['sound'])
+        pack_eval_row('T01', 'retargeting', stage1['sim_eval'], stage1['report'], stage1['sound']),
+        pack_eval_row('T02', 'RL + DR', stage2['sim_eval'], stage2['report'], stage2['sound'])
     ]
     sysid_trace = [dict(stage = 'T02 (Nominal)', **stage2['gap'], params = nominal_params.to_dict())]
     proposals = []
@@ -712,8 +460,8 @@ def train(
 
         real_reports.append(last_report)
         proposals.append(ckpt['proposal_row'])
-        log_test(f"{spec['name']} [{spec['label']}]", num_notes, ckpt['sim_eval'], last_report, last_sound, last_gap)
-        main_tests.append(pack_row(spec['name'], spec['label'], ckpt['sim_eval'], last_report, last_sound))
+        log_eval_row(f"{spec['name']} [{spec['label']}]", num_notes, ckpt['sim_eval'], last_report, last_sound, last_gap)
+        main_tests.append(pack_eval_row(spec['name'], spec['label'], ckpt['sim_eval'], last_report, last_sound))
         sysid_trace.append(dict(stage = f"{spec['name']} (Calib R{r_idx})", **last_gap, params = cur_params.to_dict()))
 
         if spec['name'] == 'T05':
@@ -721,13 +469,26 @@ def train(
             wav_path = out_dir / 'fur_elise_T05_recursive_sim2real.wav'
             lh_events = [ev for ev in capture.extracted_events if ev.hand == 0]
             snap = lh_events[1].start_step + 2 if len(lh_events) > 1 else 156
-            save_human2sim_visuals(
-                capture.frames_rgb, capture.lh_lm21_px, capture.rh_lm21_px, kb,
-                ckpt['sim_eval'].renders['cam_top'], h2s_metrics, out_dir, audio_wav = wav_path, snap_step = snap
+            save_3panel_human2sim(
+                capture.frames_rgb, capture.lh_lm21_px, capture.rh_lm21_px, kb.crop_box,
+                lambda f, lh, rh, w, h: draw_mediapipe_overlay(f, lh, rh, kb, w, h),
+                ckpt['sim_eval'].renders['cam_top'],
+                titles = (
+                    '01  Real Human Piano Video',
+                    f"02  MediaPipe + 88-Key (NCC {h2s_metrics['kb_ncc']:.2f})",
+                    '03  Bimanual Shadow Hands (MuJoCo Warp)'
+                ),
+                png_path = out_dir / 'fig1_human2sim_pipeline.png',
+                mp4_path = out_dir / 'real_human2sim_3panel_audio.mp4',
+                audio_wav = wav_path,
+                snap_step = snap
             )
             save_sync_video(
                 last_report.rgb_hero, ckpt['sim_eval'].renders['cam_hero'],
-                out_dir / 'real_vs_sim_sync_audio.mp4', audio_wav = wav_path
+                out_dir / 'real_vs_sim_sync_audio.mp4',
+                audio_wav = wav_path,
+                real_label = 'Real Shadow Hands (T05)',
+                real_box_w = 178
             )
 
     # controlled ablations
@@ -762,8 +523,8 @@ def train(
             return dict(sim_eval = sim_eval, report = report, sound = sound)
 
         ckpt = cached(f"abl_{spec['key']}.pt", run_ablation)
-        ablations[spec['key']] = pack_row(spec['code'], spec['label'], ckpt['sim_eval'], ckpt['report'], ckpt['sound'])
-        log_test(f"{spec['code']} [{spec['label']}]", num_notes, ckpt['sim_eval'], ckpt['report'], ckpt['sound'])
+        ablations[spec['key']] = pack_eval_row(spec['code'], spec['label'], ckpt['sim_eval'], ckpt['report'], ckpt['sound'])
+        log_eval_row(f"{spec['code']} [{spec['label']}]", num_notes, ckpt['sim_eval'], ckpt['report'], ckpt['sound'])
 
     # figures & results.json
 
@@ -773,8 +534,20 @@ def train(
         sound_ideal.similarity, out_dir / 'fig2_human2sim_replication.png'
     )
     plot_audio_and_sysid(
-        sysid_trace, true_params, cur_params, audio_sig['cqt_real_37'],
-        stage1['sound'], sound_t05, out_dir / 'fig3_audio_and_sysid.png'
+        sysid_trace, pack_piano_param_bars(true_params), pack_piano_param_bars(cur_params),
+        audio_sig['cqt_real_37'], stage1['sound'], sound_t05,
+        out_dir / 'fig3_audio_and_sysid.png',
+        secondary_rmse_key = 'key_rmse',
+        secondary_ylabel = 'Key RMSE (mrad)',
+        stiff_param_label = 'k_st',
+        note_names = NOTE_NAMES,
+        cqt_yticks = CQT_YTICKS,
+        guide_bins = (MIDDLE_C_KEY_IDX,),
+        row_titles = (
+            'C1. Real Human Pianist Audio (E2–E5 CQT)',
+            f"C2. Shadow Hands T01 (BC) — Match {stage1['sound'].similarity * 100:.1f}% · Wrong {stage1['sound'].error_count}",
+            f'C3. Shadow Hands T05 (Sim-to-Real) — Match {sound_t05.similarity * 100:.1f}% · Wrong {sound_t05.error_count}'
+        )
     )
 
     total_elapsed = time.perf_counter() - t_global
@@ -858,7 +631,7 @@ def run_benchmark(
             report = real_env.evaluate(pol.make_deploy_fn(cur_sched), cur_sched.event_init_a[0], f'{tag}-{mode}')
             sound = audio_judge(report)
 
-            row = pack_row(f'{tag}-{mode}', mode, sim_eval, report, sound)
+            row = pack_eval_row(f'{tag}-{mode}', mode, sim_eval, report, sound)
             pair[mode] = dict(
                 name = f"{tag}-{'SuperMimic' if use_sm else 'PurePPO'}",
                 use_supermimic = use_sm,

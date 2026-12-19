@@ -1,11 +1,49 @@
 ## humanhand2sim (wip)
 
-Implementation of HumanHand2Sim
+Implementation of HumanHand2Sim — bimanual dexterous human-to-sim retargeting, parallel Metal GPU reinforcement learning, audio-grounded system identification, and recursive real-to-sim refinement.
+
+## Usage
+
+```python
+from humanhand2sim.audio import AudioReconstructionJudge, CQTTranscriber
+
+# any continuous / percussive audio reconstruction target (drums, foley, synth)
+
+judge = AudioReconstructionJudge(audio_ref, sr = 22050)
+result = judge.evaluate_audio(audio_robot)
+
+# or any pitched / fretless instrument (guitar, cello, violin, piano, ...)
+
+judge = AudioReconstructionJudge(
+    audio_ref,
+    sr = 22050,
+    midi_base = 40,
+    n_bins = 48,
+    target_events = events,
+    transcriber = CQTTranscriber(check_intonation = True, return_cents = True)
+)
+```
 
 ## Experiments
 
+### Piano
+
+Beethoven — *Für Elise*
+
+<a href="./assets/piano_human2sim_3panel_audio.mp4"><img src="./assets/piano_human2sim_3panel_audio.webp" width="720px"></img></a>
+
 ```bash
 $ uv run train_shadow_piano.py
+```
+
+### Violin
+
+Vivaldi — *Four Seasons: Spring*
+
+<a href="./assets/violin_human2sim_3panel_audio.mp4"><img src="./assets/violin_human2sim_3panel_audio.webp" width="720px"></img></a>
+
+```bash
+$ uv run train_shadow_violin.py
 ```
 
 ## Citations

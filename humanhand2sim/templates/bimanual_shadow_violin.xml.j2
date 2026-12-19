@@ -1,0 +1,81 @@
+{% extends "bimanual_shadow.xml.j2" %}
+
+{% block extra_assets %}
+    <material name="violin_spruce" specular="0.60" shininess="0.55" rgba="0.52 0.19 0.05 1"/>
+    <material name="violin_maple" specular="0.50" shininess="0.45" rgba="0.38 0.13 0.03 1"/>
+    <material name="violin_ebony" specular="0.50" shininess="0.45" rgba="0.06 0.06 0.07 1"/>
+    <material name="violin_bridge" specular="0.22" shininess="0.20" rgba="0.86 0.74 0.54 1"/>
+    <material name="violin_string" specular="0.90" shininess="0.85" rgba="0.86 0.88 0.92 1"/>
+    <material name="violin_fhole" specular="0.10" shininess="0.10" rgba="0.03 0.02 0.02 1"/>
+    <material name="violin_stand" specular="0.40" shininess="0.35" rgba="0.18 0.19 0.22 1"/>
+    <material name="bow_pernambuco" specular="0.60" shininess="0.55" rgba="0.36 0.12 0.05 1"/>
+    <material name="bow_hair" specular="0.25" shininess="0.20" rgba="0.96 0.95 0.90 1"/>
+    <material name="bow_silver" specular="0.92" shininess="0.88" rgba="0.88 0.90 0.94 1"/>
+{% endblock %}
+
+{% block scene %}
+    <body name="violin_frame" pos="{{ violin_pos }}" quat="{{ violin_quat }}">
+      <!-- studio cradle stand anchoring the violin at ergonomic playing height -->
+      <geom name="stand_base" type="cylinder" pos="-0.155 0.000 -0.105" size="0.075 0.008" material="violin_stand" contype="0" conaffinity="0"/>
+      <geom name="stand_post" type="capsule" fromto="-0.155 0.000 -0.100 -0.155 0.000 -0.028" size="0.011" material="violin_stand" contype="0" conaffinity="0"/>
+      <geom name="stand_arm_neck" type="capsule" fromto="-0.155 0.000 -0.048 0.195 0.000 -0.016" size="0.007" material="violin_stand" contype="0" conaffinity="0"/>
+      <geom name="stand_neck_cradle" type="box" pos="0.195 0.000 -0.014" size="0.014 0.018 0.006" material="violin_ebony" contype="0" conaffinity="0"/>
+
+      <!-- 4/4 violin soundbox: lower bout, C-bout waist, upper bout -->
+      <geom name="vln_lower_bout" type="ellipsoid" pos="-0.205 0.000 -0.010" size="0.092 0.102 0.022" material="violin_spruce" contype="0" conaffinity="0"/>
+      <geom name="vln_waist" type="ellipsoid" pos="-0.108 0.000 -0.010" size="0.068 0.062 0.020" material="violin_spruce" contype="0" conaffinity="0"/>
+      <geom name="vln_upper_bout" type="ellipsoid" pos="-0.028 0.000 -0.010" size="0.072 0.082 0.020" material="violin_spruce" contype="0" conaffinity="0"/>
+      <geom name="vln_back_rim" type="ellipsoid" pos="-0.205 0.000 -0.020" size="0.094 0.104 0.012" material="violin_maple" contype="0" conaffinity="0"/>
+      <geom name="vln_upper_rim" type="ellipsoid" pos="-0.028 0.000 -0.019" size="0.074 0.084 0.011" material="violin_maple" contype="0" conaffinity="0"/>
+
+      <!-- f-holes, chinrest, tailpiece, endbutton -->
+      <geom name="vln_fhole_L" type="capsule" fromto="-0.132 0.042 0.011 -0.068 0.036 0.011" size="0.0042" material="violin_fhole" contype="0" conaffinity="0"/>
+      <geom name="vln_fhole_R" type="capsule" fromto="-0.132 -0.042 0.011 -0.068 -0.036 0.011" size="0.0042" material="violin_fhole" contype="0" conaffinity="0"/>
+      <geom name="vln_chinrest" type="ellipsoid" pos="-0.238 0.050 0.012" size="0.052 0.038 0.009" material="violin_ebony" contype="0" conaffinity="0"/>
+      <geom name="vln_tailpiece" type="box" pos="-0.215 0.000 0.016" size="0.055 0.018 0.005" material="violin_ebony" contype="0" conaffinity="0"/>
+      <geom name="vln_endbutton" type="cylinder" pos="-0.296 0.000 -0.010" quat="0.707107 0 0.707107 0" size="0.006 0.008" material="violin_ebony" contype="0" conaffinity="0"/>
+
+      <!-- carved maple arched violin bridge resting cleanly on the spruce top -->
+      <geom name="vln_bridge_body" type="box" pos="{{ '%.5f'|format(bridge_x) }} 0.000 {{ '%.5f'|format(bridge_vis_z) }}" size="0.0026 0.028 0.015" material="violin_bridge" contype="0" conaffinity="0"/>
+      <geom name="vln_bridge_foot_l" type="box" pos="{{ '%.5f'|format(bridge_x) }} 0.020 0.007" size="0.0040 0.009 0.003" material="violin_bridge" contype="0" conaffinity="0"/>
+      <geom name="vln_bridge_foot_r" type="box" pos="{{ '%.5f'|format(bridge_x) }} -0.020 0.007" size="0.0040 0.009 0.003" material="violin_bridge" contype="0" conaffinity="0"/>
+      {% for seg in bridge_arch_segs %}
+      <geom name="vln_bridge_arch_{{ loop.index0 }}" type="capsule" fromto="{{ '%.5f %.5f %.5f %.5f %.5f %.5f'|format(bridge_x, seg[0], seg[1], bridge_x, seg[2], seg[3]) }}" size="0.0026" material="violin_bridge" contype="0" conaffinity="0"/>
+      {% endfor %}
+
+      <!-- ebony fingerboard, maple neck, nut, pegbox, tuning pegs & scroll -->
+      <geom name="vln_fingerboard" type="box" pos="{{ '%.5f'|format(fb_center_x) }} 0.000 {{ '%.5f'|format(fb_surface_z - 0.0055) }}" size="{{ '%.5f'|format(fb_half_len) }} 0.034 0.0055" material="violin_ebony" contype="0" conaffinity="0"/>
+      <geom name="vln_neck" type="capsule" fromto="0.045 0.000 {{ '%.5f'|format(fb_surface_z - 0.015) }} {{ '%.5f'|format(nut_x) }} 0.000 {{ '%.5f'|format(fb_surface_z - 0.015) }}" size="0.014" material="violin_maple" contype="0" conaffinity="0"/>
+      <geom name="vln_nut" type="box" pos="{{ '%.5f'|format(nut_x + 0.003) }} 0.000 {{ '%.5f'|format(fb_surface_z + 0.002) }}" size="0.003 0.034 0.004" material="violin_ebony" contype="0" conaffinity="0"/>
+      <geom name="vln_pegbox" type="box" pos="{{ '%.5f'|format(nut_x + 0.040) }} 0.000 {{ '%.5f'|format(fb_surface_z - 0.012) }}" size="0.036 0.012 0.011" material="violin_maple" contype="0" conaffinity="0"/>
+      <geom name="vln_scroll" type="cylinder" pos="{{ '%.5f'|format(nut_x + 0.084) }} 0.000 {{ '%.5f'|format(fb_surface_z - 0.016) }}" quat="0.707107 0.707107 0 0" size="0.017 0.012" material="violin_maple" contype="0" conaffinity="0"/>
+      <geom name="vln_peg_0" type="capsule" fromto="{{ '%.5f'|format(nut_x + 0.018) }} 0.008 {{ '%.5f'|format(fb_surface_z - 0.010) }} {{ '%.5f'|format(nut_x + 0.018) }} 0.038 {{ '%.5f'|format(fb_surface_z - 0.010) }}" size="0.004" material="violin_ebony" contype="0" conaffinity="0"/>
+      <geom name="vln_peg_1" type="capsule" fromto="{{ '%.5f'|format(nut_x + 0.034) }} -0.008 {{ '%.5f'|format(fb_surface_z - 0.010) }} {{ '%.5f'|format(nut_x + 0.034) }} -0.038 {{ '%.5f'|format(fb_surface_z - 0.010) }}" size="0.004" material="violin_ebony" contype="0" conaffinity="0"/>
+      <geom name="vln_peg_2" type="capsule" fromto="{{ '%.5f'|format(nut_x + 0.050) }} 0.008 {{ '%.5f'|format(fb_surface_z - 0.010) }} {{ '%.5f'|format(nut_x + 0.050) }} 0.038 {{ '%.5f'|format(fb_surface_z - 0.010) }}" size="0.004" material="violin_ebony" contype="0" conaffinity="0"/>
+      <geom name="vln_peg_3" type="capsule" fromto="{{ '%.5f'|format(nut_x + 0.064) }} -0.008 {{ '%.5f'|format(fb_surface_z - 0.010) }} {{ '%.5f'|format(nut_x + 0.064) }} -0.038 {{ '%.5f'|format(fb_surface_z - 0.010) }}" size="0.004" material="violin_ebony" contype="0" conaffinity="0"/>
+
+      <!-- visual tailpiece-to-bridge & bridge-to-nut strings -->
+      {% for s in strings %}
+      <geom name="vln_str_tail_{{ s.idx }}" type="capsule" fromto="-0.170 {{ '%.5f'|format(s.tail_y) }} 0.020 {{ '%.5f'|format(bridge_x) }} {{ '%.5f'|format(s.bow_y) }} {{ '%.5f'|format(s.bow_z) }}" size="{{ '%.5f'|format(s.vis_rad) }}" material="violin_string" contype="0" conaffinity="0"/>
+      <geom name="vln_str_span_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(bridge_x) }} {{ '%.5f'|format(s.bow_y) }} {{ '%.5f'|format(s.bow_z) }} {{ '%.5f'|format(nut_x) }} {{ '%.5f'|format(s.fb_y) }} {{ '%.5f'|format(s.fb_z) }}" size="{{ '%.5f'|format(s.vis_rad) }}" material="violin_string" contype="0" conaffinity="0"/>
+      {% endfor %}
+
+      <!-- 4 compliant fingerboard string-stop rails (contacted by Left Shadow Hand fingertips, bitmask 2 <-> 1) -->
+      {% for s in strings %}
+      <body name="str_stop_{{ s.idx }}" pos="{{ '%.5f %.5f %.5f'|format(fb_center_x, s.fb_y, s.fb_z) }}">
+        <joint name="j_stop_{{ s.idx }}" type="slide" axis="0 0 -1" range="0 0.012" limited="true" stiffness="{{ '%.4f'|format(s.stop_stiffness) }}" springref="{{ '%.5f'|format(s.stop_springref) }}" damping="{{ '%.4f'|format(s.stop_damping) }}"/>
+        <geom name="g_stop_vis_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(-fb_half_len + 0.005) }} 0 0 {{ '%.5f'|format(fb_half_len - 0.005) }} 0 0" size="{{ '%.5f'|format(s.vis_rad) }}" material="violin_string" group="0" contype="0" conaffinity="0" mass="0.001"/>
+        <geom name="g_stop_col_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(-fb_half_len + 0.005) }} 0 0 {{ '%.5f'|format(fb_half_len - 0.005) }} 0 0" size="{{ '%.5f'|format(s.stop_col_rad) }}" rgba="0 0 0 0" group="3" contype="2" conaffinity="1" mass="0.018" friction="0.9 0.03 0.03"/>
+      </body>
+      {% endfor %}
+
+      <!-- 4 compliant arched sounding-point string sensors (contacted by Right Shadow Hand bow hair, bitmask 4 <-> 8) -->
+      {% for s in strings %}
+      <body name="str_bow_{{ s.idx }}" pos="{{ '%.5f %.5f %.5f'|format(sounding_x, s.bow_y, s.bow_z) }}">
+        <joint name="j_bow_{{ s.idx }}" type="slide" axis="{{ '%.6f %.6f %.6f'|format(s.bow_axis[0], s.bow_axis[1], s.bow_axis[2]) }}" range="0 0.012" limited="true" stiffness="{{ '%.4f'|format(s.bow_stiffness) }}" springref="{{ '%.5f'|format(s.bow_springref) }}" damping="{{ '%.4f'|format(s.bow_damping) }}"/>
+        <geom name="g_bow_vis_{{ s.idx }}" type="sphere" size="0.0032" material="violin_string" group="0" contype="0" conaffinity="0" mass="0.001"/>
+        <geom name="g_bow_col_{{ s.idx }}" type="sphere" size="{{ '%.5f'|format(s.bow_col_rad) }}" rgba="0 0 0 0" group="3" contype="4" conaffinity="8" mass="0.018" friction="0.35 0.01 0.01"/>
+      </body>
+      {% endfor %}
+    </body>
+{% endblock %}

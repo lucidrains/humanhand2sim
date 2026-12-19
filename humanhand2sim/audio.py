@@ -138,7 +138,13 @@ class KeyboardCalib:
     ncc_score: float
     crop_box: tuple[int, int, int, int]
 
-# wav io & grand-piano synthesizer
+# pitch & wav helpers
+
+def midi_to_hz(midi):
+    return A4_HZ * (2. ** ((midi - MIDI_A4) / 12.))
+
+def hz_to_midi(hz):
+    return MIDI_A4 + 12. * math.log2(max(1., float(hz)) / A4_HZ)
 
 def _pad_edge_or_trim(matrix, total_steps):
     cur_steps = size(matrix, 'k [t]')
@@ -172,15 +178,18 @@ def save_stereo_comparison_wav(audio_human, audio_robot, out_path, sample_rate =
     return write_wav(stereo, out_path, sample_rate = sample_rate)
 
 class PianoSynthesizer:
+    """Physics-driven grand piano synthesizer with hammer-escapement strike velocity."""
     sample_rate = DEFAULT_SAMPLE_RATE
     ctrl_dt = CTRL_DT
     bass_envelope = PianoEnvelope(0.18, 0.55, 0.007, 0.85, 0.14)
     treble_envelope = PianoEnvelope(0.12, 0.36, 0.005, 0.62, 0.09)
     bass_partials = ((2, 0.34, 0.28), (3, 0.14, 0.14), (4, 0.06, 0.08))
     treble_partials = ((2, 0.40, 0.28), (3, 0.16, 0.14), (4, 0.06, 0.08))
-    vel_base = 0.55
-    vel_slope = 2.6
-    vel_bounds = (0.50, 1.05)
+    min_strike_vel = 0.25                   # rad/s minimum key velocity for hammer escapement
+    strike_vel_ref = 5.50                   # rad/s fortissimo reference velocity
+    strike_vel_gamma = 0.65
+    vel_bounds = (0.20, 1.05)
+    brightness_gamma = 0.45                 # harder strikes excite brighter upper partials
     bass_vel_scale = 0.82
     note_gain = 0.25
     norm_floor = 0.95
@@ -192,6 +201,13 @@ class PianoSynthesizer:
         self.ctrl_dt = ctrl_dt
         apply_overrides(self, overrides)
 
+    def _strike_velocity(self, angles, onset, key_idx):
+        num_steps = size(angles, '[t] k')
+        seg = angles[max(0, onset - 3) : min(num_steps - 1, onset + 1) + 1, key_idx]
+        if len(seg) <= 1:
+            return max(0., angles[onset, key_idx].item() / self.ctrl_dt)
+        return max(0., (seg[1:] - seg[:-1]).max().item() / self.ctrl_dt)
+
     def synthesize(self, key_angles, midi_base = None, out_path = None):
         angles = to_tensor(key_angles)
         num_steps, num_keys = angles.shape
@@ -199,7 +215,11 @@ class PianoSynthesizer:
         num_samples = int(round(num_steps * self.ctrl_dt * self.sample_rate))
         audio = zeros(num_samples, dtype = torch.float64)
 
-        for onset, release, key_idx, peak_ang in extract_key_presses(angles):
+        for onset, release, key_idx, _ in extract_key_presses(angles, min_strike_vel = self.min_strike_vel, ctrl_dt = self.ctrl_dt):
+            dq_strike = self._strike_velocity(angles, onset, key_idx)
+            if dq_strike < self.min_strike_vel:
+                continue
+
             midi = base_midi + key_idx
             is_bass = midi < MIDI_MIDDLE_C
             env = self.bass_envelope if is_bass else self.treble_envelope
@@ -210,19 +230,22 @@ class PianoSynthesizer:
             if note_samples <= 0:
                 continue
 
+            vel_frac = min(1., max(0., (dq_strike - self.min_strike_vel) / max(self.eps, self.strike_vel_ref - self.min_strike_vel)))
+            vel_raw = self.vel_bounds[0] + (self.vel_bounds[1] - self.vel_bounds[0]) * (vel_frac ** self.strike_vel_gamma)
+            vel = vel_raw * (self.bass_vel_scale if is_bass else 1.)
+
             times = arange(note_samples, dtype = torch.float64) / self.sample_rate
             release_env = where(times <= hold_s, torch.ones_like(times), torch.exp(-(times - hold_s) / env.tau_release))
             envelope = (1. - torch.exp(-times / env.tau_attack)) * torch.exp(-times / env.tau_decay) * release_env
 
-            freq_hz = A4_HZ * (2. ** ((midi - MIDI_A4) / 12.))
-            omega = 2. * math.pi * freq_hz * times
+            omega = 2. * math.pi * midi_to_hz(midi) * times
             partials = self.bass_partials if is_bass else self.treble_partials
-            overtones = sum(amp * (h * omega).sin() * torch.exp(-times / tau) for h, amp, tau in partials)
-            waveform = omega.sin() + overtones
-
-            vel = min(self.vel_bounds[1], max(self.vel_bounds[0], self.vel_base + self.vel_slope * peak_ang))
-            vel = vel * (self.bass_vel_scale if is_bass else 1.)
-            audio[start : start + note_samples] += self.note_gain * vel * envelope * waveform
+            bright = max(0.15, vel_raw)
+            overtones = sum(
+                amp * (bright ** (self.brightness_gamma * (h - 1))) * (h * omega).sin() * torch.exp(-times / tau)
+                for h, amp, tau in partials
+            )
+            audio[start : start + note_samples] += self.note_gain * vel * envelope * (omega.sin() + overtones)
 
         peak = audio.abs().max().item()
         if peak > self.eps:
@@ -247,90 +270,316 @@ def synthesize_piano_audio(
         key_angles, midi_base = midi_base, out_path = out_path
     )
 
-# pure-audio CQT transcription & SignalJudge extension
+# general spectral, pitch & audio-reconstruction primitives
 
-class PianoTranscriber:
+def extract_cqt(audio, sr, total_steps, midi_start, n_bins, bins_per_octave = 12, ctrl_dt = CTRL_DT, pad_mode = 'constant'):
+    audio_np = to_numpy(to_tensor(audio))
+    hop = int(round(sr * ctrl_dt))
+    fmin = librosa.midi_to_hz(midi_start)
+    raw = to_tensor(np.abs(librosa.cqt(audio_np, sr = sr, hop_length = hop, fmin = fmin, n_bins = n_bins, bins_per_octave = bins_per_octave)))
+    return _pad_edge_or_trim(raw, total_steps) if pad_mode == 'edge' else pad_or_truncate_at_dim(raw, total_steps, dim = 1)
+
+def extract_log_mel(audio, sr, total_steps, n_mels = 64, n_fft = 1024, log_gain = 12., ctrl_dt = CTRL_DT):
+    audio_np = to_numpy(to_tensor(audio))
+    hop = int(round(sr * ctrl_dt))
+    mel = librosa.feature.melspectrogram(y = audio_np, sr = sr, n_fft = n_fft, hop_length = hop, n_mels = n_mels, power = 1.)
+    return torch.log1p(log_gain * pad_or_truncate_at_dim(to_tensor(mel), total_steps, dim = 1))
+
+def extract_microphone_f0(audio, sr, total_steps, midi_min, midi_max, ctrl_dt = CTRL_DT):
+    """Extract frame-aligned monophonic pitch (Hz) & voiced mask purely from recorded audio."""
+    audio_np = to_numpy(to_tensor(audio))
+    hop = int(round(sr * ctrl_dt))
+    f0_np, voiced_np, _ = librosa.pyin(
+        audio_np,
+        fmin = librosa.midi_to_hz(midi_min),
+        fmax = librosa.midi_to_hz(midi_max),
+        sr = sr, hop_length = hop, frame_length = 2048
+    )
+    f0 = pad_or_truncate_at_dim(to_tensor(np.nan_to_num(f0_np, nan = 0.)), total_steps, dim = 0)
+    voiced = pad_or_truncate_at_dim(to_tensor(voiced_np.astype(np.float32)), total_steps, dim = 0) > 0.5
+    return f0, voiced & (f0 > 0.)
+
+class CQTTranscriber:
+    """Configurable pure-audio CQT pitch & onset transcriber for pitched instruments (fretted, keyed, or fretless)."""
     fine_subbins = 3
     silence_thresh = 1e-4
+    harmonic_weights = ((12, 0.50), (19, 0.24))
+    attack_thresh = 0.36
+    peak_thresh = 0.72
+    min_gap = 5
+    post_win = 5
+    tail_margin = 3
+    neighbor_ratio = 0.35
+    check_intonation = False
+    intonation_center_ratio = 0.82
+    prune_overtone_shifts = ()
+    overtone_fund_ratio = 0.45
+    return_cents = False
+
+    def __init__(self, **overrides):
+        apply_overrides(self, overrides)
+
+    def _thresh_for(self, spec, midi):
+        return spec(midi) if callable(spec) else spec
+
+    def transcribe(self, audio_robot, sr, total_steps, n_bins = N_KEYS, midi_base = MIDI_START):
+        cqt_semi = extract_cqt(audio_robot, sr, total_steps, midi_base, n_bins)
+        if cqt_semi.max().item() < self.silence_thresh:
+            return ([], cqt_semi, 0.) if self.return_cents else ([], cqt_semi)
+
+        fine_bins = (n_bins - 1) * self.fine_subbins + 1
+        cqt_fine_all = extract_cqt(audio_robot, sr, total_steps, midi_base, fine_bins, bins_per_octave = 12 * self.fine_subbins)
+        cqt_center = cqt_fine_all[::self.fine_subbins]
+
+        cqt_clean = cqt_center.clone()
+        for shift, weight in self.harmonic_weights:
+            if shift < n_bins:
+                cqt_clean[shift:] = (cqt_clean[shift:] - weight * cqt_center[:-shift]).clamp(min = 0.)
+
+        prev_max = torch.maximum(cqt_clean[:, :-1], shift_right(cqt_clean, 1, dim = 1)[:, :-1])
+        attack = pad_left_at_dim((cqt_clean[:, 1:] - prev_max).clamp(min = 0.), 1, dim = 1)
+
+        raw_onsets = []
+        for bin_idx in range(n_bins):
+            midi = midi_base + bin_idx
+            atk_thr = self._thresh_for(self.attack_thresh, midi)
+            pk_thr = self._thresh_for(self.peak_thresh, midi)
+            last_step = -self.min_gap - 1
+
+            for step in find_local_peaks_1d(attack[bin_idx], atk_thr, lo = 1, hi = total_steps - self.tail_margin):
+                if (step - last_step) < self.min_gap:
+                    continue
+
+                post_end = min(total_steps, step + self.post_win)
+                post_peak = cqt_clean[bin_idx, step:post_end].max().item()
+                if post_peak < pk_thr:
+                    continue
+
+                lo = max(0, step - 1)
+                left_nbr = cqt_clean[bin_idx - 1, lo:post_end].max().item() if bin_idx > 0 else 0.
+                right_nbr = cqt_clean[bin_idx + 1, lo:post_end].max().item() if bin_idx + 1 < n_bins else 0.
+                if post_peak < self.neighbor_ratio * max(left_nbr, right_nbr):
+                    continue
+
+                cents = 0.
+                if self.check_intonation:
+                    f_idx = bin_idx * self.fine_subbins
+                    f_lo = max(0, f_idx - 1)
+                    f_hi = min(fine_bins, f_idx + 2)
+                    sub_slice = cqt_fine_all[f_lo:f_hi, step:post_end].mean(dim = 1)
+                    if sub_slice[f_idx - f_lo].item() < self.intonation_center_ratio * sub_slice.max().item():
+                        continue
+                    if 0 < f_idx < fine_bins - 1:
+                        a, b, c = sub_slice[0].item(), sub_slice[1].item(), sub_slice[2].item()
+                        denom = a - 2. * b + c
+                        if denom < -1e-6:
+                            delta = max(-0.5, min(0.5, 0.5 * (a - c) / denom))
+                            cents = abs(delta) * (100. / self.fine_subbins)
+
+                raw_onsets.append((step, bin_idx, post_peak, cents))
+                last_step = step
+
+        prune_set = set(self.prune_overtone_shifts)
+        onsets = []
+        cents_errs = []
+        for step, bin_idx, peak_val, cents in raw_onsets:
+            if prune_set and any(
+                abs(s2 - step) <= 1 and (bin_idx - n2) in prune_set and p2 >= self.overtone_fund_ratio * peak_val
+                for s2, n2, p2, _ in raw_onsets
+            ):
+                continue
+            onsets.append((step, bin_idx))
+            cents_errs.append(cents)
+
+        onsets = sorted(onsets)
+        if self.return_cents:
+            return onsets, cqt_semi, sum(cents_errs) / max(1, len(cents_errs))
+        return onsets, cqt_semi
+
+    def __call__(self, audio_robot, sr, total_steps, n_bins = N_KEYS, midi_base = MIDI_START):
+        return self.transcribe(audio_robot, sr, total_steps, n_bins = n_bins, midi_base = midi_base)
+
+class AudioReconstructionJudge(SignalJudge):
+    """Instrument-agnostic pure-audio reconstruction SignalJudge (supports arbitrary audio or pitched instruments)."""
+    modality = 'audio'
+    cqt_log_gain = 12.
+    mel_n_mels = 64
+    active_quantile = 0.18
+    chroma_norm_thresh = 0.2
+    silence_thresh = 1e-4
+    spectral_error_thresh = 0.72
+
+    def __init__(
+        self,
+        audio_human_ref,
+        sr = DEFAULT_SAMPLE_RATE,
+        total_steps = None,
+        *,
+        cqt_real_ref = None,
+        target_events = None,
+        midi_base = MIDI_START,
+        n_bins = None,
+        chroma_octaves = 3,
+        onset_tol_steps = 6,
+        transcriber = None,
+        synthesizer = None,
+        audio_from_report = None,
+        **overrides
+    ):
+        self.audio_human_ref = to_tensor(audio_human_ref)
+        self.sr = sr
+        self.midi_base = midi_base
+        self.chroma_octaves = chroma_octaves
+        self.onset_tol_steps = onset_tol_steps
+        self.target_events = list(target_events) if exists(target_events) else None
+        self.transcriber = transcriber
+        self.synthesizer = synthesizer
+        self.audio_from_report = audio_from_report
+        apply_overrides(self, overrides)
+
+        hop = int(round(sr * CTRL_DT))
+        inferred_steps = max(1, int(round(len(self.audio_human_ref) / hop)))
+        if exists(cqt_real_ref):
+            self.cqt_ref = to_tensor(cqt_real_ref)
+            self.n_bins, self.total_steps = self.cqt_ref.shape
+        elif exists(n_bins):
+            self.n_bins = n_bins
+            self.total_steps = default(total_steps, inferred_steps)
+            self.cqt_ref = extract_cqt(self.audio_human_ref, sr, self.total_steps, midi_base, n_bins)
+        else:
+            self.cqt_ref = None
+            self.n_bins = 0
+            self.total_steps = default(total_steps, inferred_steps)
+
+        self.mel_ref = extract_log_mel(self.audio_human_ref, sr, self.total_steps, n_mels = self.mel_n_mels, log_gain = self.cqt_log_gain)
+
+    def _chroma_similarity(self, robot_wav):
+        if robot_wav.abs().max().item() <= self.silence_thresh or self.n_bins <= 0:
+            return 0.
+        chroma_kwargs = dict(
+            sr = self.sr,
+            hop_length = int(round(self.sr * CTRL_DT)),
+            fmin = librosa.midi_to_hz(self.midi_base),
+            n_octaves = self.chroma_octaves
+        )
+        chroma_human = to_tensor(librosa.feature.chroma_cqt(y = to_numpy(self.audio_human_ref), **chroma_kwargs))
+        chroma_robot = to_tensor(librosa.feature.chroma_cqt(y = to_numpy(robot_wav), **chroma_kwargs))
+        n = min(size(chroma_human, 'c [t]'), size(chroma_robot, 'c [t]'))
+        chroma_active = chroma_human[:, :n].norm(dim = 0) > self.chroma_norm_thresh
+        return frame_cosine(chroma_human[:, :n], chroma_robot[:, :n], chroma_active, dim = 0)
+
+    def evaluate_audio(self, audio_robot):
+        robot_wav = to_tensor(audio_robot)
+        silent = robot_wav.abs().max().item() <= self.silence_thresh
+
+        mel_robot = extract_log_mel(robot_wav, self.sr, self.total_steps, n_mels = self.mel_n_mels, log_gain = self.cqt_log_gain)
+        mel_norm = self.mel_ref.norm(dim = 0)
+        mel_active = mel_norm > torch.quantile(mel_norm, self.active_quantile)
+        mel_sim = 0. if silent else frame_cosine(self.mel_ref, mel_robot, mel_active, dim = 0)
+
+        artifacts = dict(audio_wav = robot_wav, mel_robot = mel_robot)
+        metrics = dict(mel_sim = mel_sim)
+
+        # Pitched CQT + discrete event transcription when configured
+        if exists(self.cqt_ref) and exists(self.transcriber) and exists(self.target_events):
+            res = self.transcriber(robot_wav, self.sr, self.total_steps, n_bins = self.n_bins, midi_base = self.midi_base)
+            heard_onsets, cqt_robot = res[0], res[1]
+            mean_cents = res[2] if len(res) > 2 else None
+
+            ref_log = torch.log1p(self.cqt_log_gain * self.cqt_ref)
+            robot_log = torch.log1p(self.cqt_log_gain * cqt_robot)
+            ref_norm = ref_log.norm(dim = 0)
+            active = ref_norm > torch.quantile(ref_norm, self.active_quantile)
+            cqt_cos = frame_cosine(ref_log, robot_log, active, dim = 0)
+
+            score = match_onsets(heard_onsets, self.target_events, onset_tol_steps = self.onset_tol_steps)
+            metrics.update(
+                chroma_sim = self._chroma_similarity(robot_wav),
+                hit_notes = score.hit_notes,
+                missed_notes = score.missed_notes,
+                extra_notes = score.extra_notes
+            )
+            if exists(mean_cents):
+                metrics['intonation_cents'] = round(mean_cents, 2)
+            artifacts['cqt_robot'] = cqt_robot
+            return SignalEval(
+                modality = self.modality,
+                error_count = score.wrong_notes,
+                similarity = cqt_cos,
+                f1 = score.f1_score,
+                metrics = metrics,
+                artifacts = artifacts
+            )
+
+        # Pure spectral audio-reconstruction mode (drums, foley, continuous timbre, or untrimmed audio target)
+        if silent:
+            spec_err_frames = int(mel_active.sum().item())
+            onset_sim = 0.
+        else:
+            ref_a = self.mel_ref[:, mel_active]
+            rob_a = mel_robot[:, mel_active]
+            per_frame = F.cosine_similarity(ref_a, rob_a, dim = 0)
+            spec_err_frames = int((per_frame < self.spectral_error_thresh).sum().item())
+            ref_flux = (self.mel_ref[:, 1:] - self.mel_ref[:, :-1]).clamp(min = 0.).sum(dim = 0)
+            rob_flux = (mel_robot[:, 1:] - mel_robot[:, :-1]).clamp(min = 0.).sum(dim = 0)
+            onset_sim = F.cosine_similarity(ref_flux.unsqueeze(0), rob_flux.unsqueeze(0)).item() if rob_flux.norm().item() > 1e-6 else 0.
+
+        metrics['onset_sim'] = onset_sim
+        return SignalEval(
+            modality = self.modality,
+            error_count = spec_err_frames,
+            similarity = mel_sim,
+            f1 = 0.5 * (mel_sim + max(0., onset_sim)),
+            metrics = metrics,
+            artifacts = artifacts
+        )
+
+    def evaluate(self, report, wav_out = None, stereo_out = None):
+        if 'audio_wav' in report.signals:
+            audio = report.signals['audio_wav']
+            if exists(wav_out):
+                write_wav(audio, wav_out, sample_rate = self.sr)
+        elif exists(self.audio_from_report):
+            audio = self.audio_from_report(report, wav_out = wav_out)
+        elif exists(self.synthesizer):
+            audio = self.synthesizer(report.key_angles, out_path = wav_out)
+        else:
+            raise ValueError('AudioReconstructionJudge requires report.signals["audio_wav"], audio_from_report, or synthesizer')
+
+        if exists(stereo_out):
+            save_stereo_comparison_wav(self.audio_human_ref, audio, stereo_out, sample_rate = self.sr)
+        return self.evaluate_audio(audio)
+
+# piano specialization (built on CQTTranscriber & AudioReconstructionJudge)
+
+class PianoTranscriber(CQTTranscriber):
     octave_weight = 0.50
     twelfth_weight = 0.24
     bass_attack_thresh = 0.24
     bass_peak_thresh = 0.72
     treble_attack_thresh = 0.36
     treble_peak_thresh = 0.85
-    min_gap = 5
-    post_win = 5
-    tail_margin = 3
-    neighbor_ratio = 0.35
 
     def __init__(self, **overrides):
-        apply_overrides(self, overrides)
+        super().__init__(**overrides)
+        self.harmonic_weights = ((12, self.octave_weight), (19, self.twelfth_weight))
+        self.attack_thresh = lambda midi: self.bass_attack_thresh if midi < MIDI_MIDDLE_C else self.treble_attack_thresh
+        self.peak_thresh = lambda midi: self.bass_peak_thresh if midi < MIDI_MIDDLE_C else self.treble_peak_thresh
 
-    def transcribe(self, audio_robot, sr, total_steps, n_keys = N_KEYS, midi_base = None):
-        audio_np = to_numpy(to_tensor(audio_robot))
-        base_midi = default(midi_base, MIDI_START if n_keys == N_KEYS else MIDI_MIDDLE_C)
-        hop = int(round(sr * CTRL_DT))
-        fmin = librosa.midi_to_hz(base_midi)
+    def transcribe(self, audio_robot, sr, total_steps, n_keys = N_KEYS, midi_base = None, n_bins = None):
+        bins = default(n_bins, n_keys)
+        base_midi = default(midi_base, MIDI_START if bins == N_KEYS else MIDI_MIDDLE_C)
+        return super().transcribe(audio_robot, sr, total_steps, n_bins = bins, midi_base = base_midi)
 
-        raw_semi = np.abs(librosa.cqt(audio_np, sr = sr, hop_length = hop, fmin = fmin, n_bins = n_keys, bins_per_octave = 12))
-        cqt_semitone = pad_or_truncate_at_dim(to_tensor(raw_semi), total_steps, dim = 1)
-        if cqt_semitone.max().item() < self.silence_thresh:
-            return [], cqt_semitone
-
-        fine_bins = (n_keys - 1) * self.fine_subbins + 1
-        raw_fine = np.abs(librosa.cqt(
-            audio_np, sr = sr, hop_length = hop, fmin = fmin,
-            n_bins = fine_bins, bins_per_octave = 12 * self.fine_subbins
-        ))
-        cqt = pad_or_truncate_at_dim(to_tensor(raw_fine)[::self.fine_subbins], total_steps, dim = 1)
-
-        cqt_clean = cqt.clone()
-        for shift, weight in ((12, self.octave_weight), (19, self.twelfth_weight)):
-            if shift < n_keys:
-                cqt_clean[shift:] = (cqt_clean[shift:] - weight * cqt[:-shift]).clamp(min = 0.)
-
-        prev_max = torch.maximum(cqt_clean[:, :-1], shift_right(cqt_clean, 1, dim = 1)[:, :-1])
-        attack = pad_left_at_dim((cqt_clean[:, 1:] - prev_max).clamp(min = 0.), 1, dim = 1)
-        onsets = []
-
-        for key_idx in range(n_keys):
-            is_bass = (base_midi + key_idx) < MIDI_MIDDLE_C
-            attack_thresh = self.bass_attack_thresh if is_bass else self.treble_attack_thresh
-            peak_thresh = self.bass_peak_thresh if is_bass else self.treble_peak_thresh
-            last_step = -self.min_gap - 1
-
-            for step in find_local_peaks_1d(attack[key_idx], attack_thresh, lo = 1, hi = total_steps - self.tail_margin):
-                if (step - last_step) < self.min_gap:
-                    continue
-
-                post_end = min(total_steps, step + self.post_win)
-                post_peak = cqt_clean[key_idx, step:post_end].max().item()
-                if post_peak < peak_thresh:
-                    continue
-
-                lo = max(0, step - 1)
-                left_nbr = cqt_clean[key_idx - 1, lo:post_end].max().item() if key_idx > 0 else 0.
-                right_nbr = cqt_clean[key_idx + 1, lo:post_end].max().item() if key_idx + 1 < n_keys else 0.
-                if post_peak >= self.neighbor_ratio * max(left_nbr, right_nbr):
-                    onsets.append((step, key_idx))
-                    last_step = step
-
-        return sorted(onsets), cqt_semitone
-
-    def __call__(self, audio_robot, sr, total_steps, n_keys = N_KEYS, midi_base = None):
-        return self.transcribe(audio_robot, sr, total_steps, n_keys = n_keys, midi_base = midi_base)
+    def __call__(self, audio_robot, sr, total_steps, n_keys = N_KEYS, midi_base = None, n_bins = None):
+        return self.transcribe(audio_robot, sr, total_steps, n_keys = n_keys, midi_base = midi_base, n_bins = n_bins)
 
 def transcribe_audio_only(audio_robot, sr, total_steps, n_keys = N_KEYS, midi_base = None):
     return PianoTranscriber().transcribe(audio_robot, sr, total_steps, n_keys = n_keys, midi_base = midi_base)
 
-class PianoAudioJudge(SignalJudge):
-    modality = 'audio'
-    cqt_log_gain = 12.
-    active_quantile = 0.18
-    chroma_norm_thresh = 0.2
+class PianoAudioJudge(AudioReconstructionJudge):
     full_chroma_octaves = 3
     short_chroma_octaves = 2
-    silence_thresh = 1e-4
 
     def __init__(
         self,
@@ -343,67 +592,21 @@ class PianoAudioJudge(SignalJudge):
         synthesizer = None,
         **overrides
     ):
-        self.cqt_ref = to_tensor(cqt_real_ref)
-        self.audio_human_ref = to_tensor(audio_human_ref)
-        self.target_events = list(target_events)
-        self.sr = sr
-        self.onset_tol_steps = onset_tol_steps
-        apply_overrides(self, overrides)
-        self.transcriber = default(transcriber, PianoTranscriber(silence_thresh = self.silence_thresh))
-        self.synthesizer = default(synthesizer, PianoSynthesizer(sample_rate = self.sr))
-
-    def evaluate_audio(self, audio_robot):
-        robot_wav = to_tensor(audio_robot)
-        num_keys, total_steps = self.cqt_ref.shape
+        num_keys = to_tensor(cqt_real_ref).shape[0]
         base_midi = MIDI_START if num_keys == N_KEYS else MIDI_MIDDLE_C
-        heard_onsets, cqt_robot = self.transcriber(robot_wav, self.sr, total_steps, n_keys = num_keys, midi_base = base_midi)
-
-        ref_log = torch.log1p(self.cqt_log_gain * self.cqt_ref)
-        robot_log = torch.log1p(self.cqt_log_gain * cqt_robot)
-        ref_norm = ref_log.norm(dim = 0)
-        active = ref_norm > torch.quantile(ref_norm, self.active_quantile)
-        cqt_cos = frame_cosine(ref_log, robot_log, active, dim = 0)
-
-        chroma_sim = 0.
-        if robot_wav.abs().max().item() > self.silence_thresh:
-            chroma_kwargs = dict(
-                sr = self.sr,
-                hop_length = int(round(self.sr * CTRL_DT)),
-                fmin = librosa.midi_to_hz(base_midi),
-                n_octaves = self.full_chroma_octaves if num_keys == N_KEYS else self.short_chroma_octaves
-            )
-            chroma_human = to_tensor(librosa.feature.chroma_cqt(y = to_numpy(self.audio_human_ref), **chroma_kwargs))
-            chroma_robot = to_tensor(librosa.feature.chroma_cqt(y = to_numpy(robot_wav), **chroma_kwargs))
-            n = min(size(chroma_human, 'c [t]'), size(chroma_robot, 'c [t]'))
-            chroma_active = chroma_human[:, :n].norm(dim = 0) > self.chroma_norm_thresh
-            chroma_sim = frame_cosine(chroma_human[:, :n], chroma_robot[:, :n], chroma_active, dim = 0)
-
-        score = match_onsets(heard_onsets, self.target_events, onset_tol_steps = self.onset_tol_steps)
-        return SignalEval(
-            modality = self.modality,
-            error_count = score.wrong_notes,
-            similarity = cqt_cos,
-            f1 = score.f1_score,
-            metrics = dict(
-                chroma_sim = chroma_sim,
-                hit_notes = score.hit_notes,
-                missed_notes = score.missed_notes,
-                extra_notes = score.extra_notes
-            ),
-            artifacts = dict(cqt_robot = cqt_robot, audio_wav = robot_wav)
+        n_octaves = self.full_chroma_octaves if num_keys == N_KEYS else self.short_chroma_octaves
+        super().__init__(
+            audio_human_ref = audio_human_ref,
+            sr = sr,
+            cqt_real_ref = cqt_real_ref,
+            target_events = target_events,
+            midi_base = base_midi,
+            chroma_octaves = n_octaves,
+            onset_tol_steps = onset_tol_steps,
+            transcriber = default(transcriber, PianoTranscriber(silence_thresh = self.silence_thresh)),
+            synthesizer = default(synthesizer, PianoSynthesizer(sample_rate = sr)),
+            **overrides
         )
-
-    def evaluate(self, report, wav_out = None, stereo_out = None):
-        if 'audio_wav' in report.signals:
-            audio = report.signals['audio_wav']
-            if exists(wav_out):
-                write_wav(audio, wav_out, sample_rate = self.sr)
-        else:
-            audio = self.synthesizer(report.key_angles, out_path = wav_out)
-
-        if exists(stereo_out):
-            save_stereo_comparison_wav(self.audio_human_ref, audio, stereo_out, sample_rate = self.sr)
-        return self.evaluate_audio(audio)
 
 def judge_by_sound(audio_robot, cqt_real_ref, audio_human_ref, target_events, sr = DEFAULT_SAMPLE_RATE, onset_tol_steps = 6):
     judge = PianoAudioJudge(cqt_real_ref, audio_human_ref, target_events, sr = sr, onset_tol_steps = onset_tol_steps)
@@ -690,11 +893,7 @@ class PianoAudioExtractor(SignalExtractor):
         return notes
 
     def extract_bimanual_notes(self, audio_wav, sr, lh_tips_px, rh_tips_px, kb, total_steps):
-        raw_cqt = np.abs(librosa.cqt(
-            to_numpy(to_tensor(audio_wav)), sr = sr, hop_length = int(round(sr * CTRL_DT)),
-            fmin = librosa.midi_to_hz(CQT_EXTRACT_MIDI_BASE), n_bins = CQT_EXTRACT_BINS, bins_per_octave = 12
-        ))
-        cqt_full = _pad_edge_or_trim(to_tensor(raw_cqt), total_steps)
+        cqt_full = extract_cqt(audio_wav, sr, total_steps, CQT_EXTRACT_MIDI_BASE, CQT_EXTRACT_BINS, pad_mode = 'edge')
         cqt_log = torch.log1p(self.cqt_gain * cqt_full)
         flux_full = pad_left_at_dim(cqt_log.diff(dim = 1).clamp(min = 0.), 1, dim = 1)
 

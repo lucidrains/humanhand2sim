@@ -567,9 +567,23 @@ def sample_world_params(center, dr, nworld, gen = None):
     batch['latency'] = choices[torch.randint(0, len(choices), (nworld,), generator = gen)]
     return batch
 
-def apply_world_params_to_engine(engine, model, params_batch, n_keys = N_KEYS, act_prm_width = 6):
+def apply_body_world_params_to_engine(
+    engine,
+    model,
+    params_batch,
+    body_name = 'piano_frame',
+    n_env_dofs = N_KEYS,
+    n_hand_dofs = None,
+    pose_keys = ('piano_dx', 'piano_dy', 'piano_dz', 'piano_yaw'),
+    stiff_key = 'key_stiffness_scale',
+    damp_key = 'key_damping_scale',
+    wrist_act_idxs = WRIST_ACT_IDXS,
+    finger_act_idxs = FINGER_ACT_IDXS,
+    act_prm_width = 6
+):
+    """Apply batched per-world pose, stiffness, damping & PD gains for any bimanual instrument/task body."""
     w = engine.nworld
-    piano_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'piano_frame')
+    body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name) if exists(body_name) else -1
 
     def tile(arr, pattern):
         return repeat(to_tensor(arr), pattern, w = w).clone()
@@ -577,21 +591,24 @@ def apply_world_params_to_engine(engine, model, params_batch, n_keys = N_KEYS, a
     body_pos = tile(model.body_pos, 'n c -> w n c')
     body_quat = tile(model.body_quat, 'n c -> w n c')
 
-    if piano_body_id >= 0:
-        for axis, key in enumerate(('piano_dx', 'piano_dy', 'piano_dz')):
-            body_pos[:, piano_body_id, axis] += params_batch[key]
-        body_quat[:, piano_body_id] = yaw_to_quat(params_batch['piano_yaw'])
+    if body_id >= 0:
+        for axis, key in enumerate(pose_keys[:3]):
+            body_pos[:, body_id, axis] += params_batch[key]
+        body_quat[:, body_id] = yaw_to_quat(params_batch[pose_keys[3]])
 
     jnt_stiffness = tile(model.jnt_stiffness, 'n -> w n')
     dof_damping = tile(model.dof_damping, 'n -> w n')
-    if n_keys > 0:
-        jnt_stiffness[:, :n_keys] = einx.multiply('w k, w -> w k', jnt_stiffness[:, :n_keys], params_batch['key_stiffness_scale'])
-        dof_damping[:, :n_keys] = einx.multiply('w k, w -> w k', dof_damping[:, :n_keys], params_batch['key_damping_scale'])
-    dof_damping[:, n_keys:] = einx.multiply('w d, w -> w d', dof_damping[:, n_keys:], params_batch['hand_damping_scale'])
+    if n_env_dofs > 0:
+        jnt_stiffness[:, :n_env_dofs] = einx.multiply('w k, w -> w k', jnt_stiffness[:, :n_env_dofs], params_batch[stiff_key])
+        dof_damping[:, :n_env_dofs] = einx.multiply('w k, w -> w k', dof_damping[:, :n_env_dofs], params_batch[damp_key])
+    hand_end = n_env_dofs + n_hand_dofs if exists(n_hand_dofs) else model.nv
+    dof_damping[:, n_env_dofs:hand_end] = einx.multiply(
+        'w d, w -> w d', dof_damping[:, n_env_dofs:hand_end], params_batch['hand_damping_scale']
+    )
 
     act_gain = tile(model.actuator_gainprm[:, :act_prm_width], 'u p -> w u p')
     act_bias = tile(model.actuator_biasprm[:, :act_prm_width], 'u p -> w u p')
-    for idxs, key in ((WRIST_ACT_IDXS, 'wrist_kp_scale'), (FINGER_ACT_IDXS, 'finger_kp_scale')):
+    for idxs, key in ((wrist_act_idxs, 'wrist_kp_scale'), (finger_act_idxs, 'finger_kp_scale')):
         act_gain[:, idxs, 0] = einx.multiply('w u, w -> w u', act_gain[:, idxs, 0], params_batch[key])
         act_bias[:, idxs, 1] = einx.multiply('w u, w -> w u', act_bias[:, idxs, 1], params_batch[key])
 
@@ -605,6 +622,15 @@ def apply_world_params_to_engine(engine, model, params_batch, n_keys = N_KEYS, a
         act_biasprm = to_numpy(act_bias)
     )
     engine.flush_world_tables()
+
+def apply_world_params_to_engine(engine, model, params_batch, n_keys = N_KEYS, act_prm_width = 6):
+    apply_body_world_params_to_engine(
+        engine, model, params_batch,
+        body_name = 'piano_frame', n_env_dofs = n_keys,
+        pose_keys = ('piano_dx', 'piano_dy', 'piano_dz', 'piano_yaw'),
+        stiff_key = 'key_stiffness_scale', damp_key = 'key_damping_scale',
+        act_prm_width = act_prm_width
+    )
 
 # task events, piano layout, onset scoring & 14-D -> 20-D synergy mapping
 
@@ -662,10 +688,27 @@ def piano_layout(
 
     return dict(body_pos = body_pos, strike_pos = strike_pos, is_black = IS_BLACK.clone())
 
-def extract_key_presses(key_angles, press_thresh = KEY_PRESS_THRESH, release_thresh = 0.024, refractory = 3):
+def extract_key_presses(
+    key_angles,
+    press_thresh = KEY_PRESS_THRESH,
+    release_thresh = 0.024,
+    refractory = 3,
+    min_strike_vel = 0.25,
+    ctrl_dt = CTRL_DT
+):
+    """Extract piano key presses gated by hammer-escapement strike velocity."""
     angles = to_tensor(key_angles)
     num_steps = size(angles, '[t] k')
     presses = []
+
+    def struck_fast_enough(step, key_idx):
+        if min_strike_vel <= 0.:
+            return True
+        lo = max(0, step - 3)
+        hi = min(num_steps - 1, step + 1)
+        seg = angles[lo : hi + 1, key_idx]
+        dq = (seg[1:] - seg[:-1]).max().item() / ctrl_dt if len(seg) > 1 else angles[step, key_idx].item() / ctrl_dt
+        return dq >= min_strike_vel
 
     for key_idx in (angles >= press_thresh).any(dim = 0).nonzero(as_tuple = True)[0].tolist():
         col = angles[:, key_idx]
@@ -676,8 +719,9 @@ def extract_key_presses(key_angles, press_thresh = KEY_PRESS_THRESH, release_thr
 
         for step in range(num_steps):
             if not exists(start) and high[step] and (step - last_onset) >= refractory:
-                start = step
-                last_onset = step
+                if struck_fast_enough(step, key_idx):
+                    start = step
+                    last_onset = step
             elif exists(start) and low[step]:
                 presses.append((start, step, key_idx, col[start : step + 1].max().item()))
                 start = None
@@ -1095,13 +1139,14 @@ def _skew(axis):
     return stack((stack((z, -axis[2], axis[1])), stack((axis[2], z, -axis[0])), stack((-axis[1], axis[0], z))))
 
 class ShadowKinematics(Module):
-    def __init__(self, model, hand_dof_start = None, axis_eps = 1e-12, rot_eps = 1e-6):
+    """Differentiable batched PyTorch FK for Shadow Hand fingertips and optional attached tool/instrument sites."""
+
+    def __init__(self, model, hand_dof_start = None, site_names = (), axis_eps = 1e-12, rot_eps = 1e-6):
         super().__init__()
         self.tip_geom_ids = get_tip_geom_ids(model)
         lh_tx_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'lh_tx')
         dof_start = default(hand_dof_start, int(model.jnt_qposadr[lh_tx_id]))
 
-        self.chains = []
         vecs = []
         mats = []
 
@@ -1109,10 +1154,8 @@ class ShadowKinematics(Module):
             store.append(to_tensor(arr))
             return len(store) - 1
 
-        for geom_id in self.tip_geom_ids.reshape(-1).tolist():
+        def build_chain(body_id, local_offset):
             chain = []
-            body_id = int(model.geom_bodyid[geom_id])
-
             while body_id != 0:
                 jnt_adr = int(model.body_jntadr[body_id])
                 jnt_num = int(model.body_jntnum[body_id])
@@ -1143,21 +1186,33 @@ class ShadowKinematics(Module):
                 body_id = int(model.body_parentid[body_id])
 
             chain.reverse()
-            self.chains.append((chain, add(vecs, model.geom_pos[geom_id])))
+            return chain, add(vecs, local_offset)
+
+        self.chains = [
+            build_chain(int(model.geom_bodyid[gid]), model.geom_pos[gid])
+            for gid in self.tip_geom_ids.reshape(-1).tolist()
+        ]
+        self.site_ids = tensor(
+            [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, name) for name in site_names],
+            dtype = torch.long
+        )
+        self.site_chains = [
+            build_chain(int(model.site_bodyid[sid]), model.site_pos[sid])
+            for sid in self.site_ids.tolist()
+        ]
 
         self.register_buffer('eye3', eye(3))
         self.register_buffer('vecs', stack(vecs))
         self.register_buffer('mats', stack(mats))
 
-    def forward(self, q_hand):                  # (* 40) -> (* 2 5 3)
-        q_flat, unpack = pack_with_inverse(q_hand, '* d')
+    def _eval_chains(self, q_flat, chains):
         batch = size(q_flat, '[b] d')
         eye_b = repeat(self.eye3, 'i j -> b i j', b = batch)
         slide_t = int(mujoco.mjtJoint.mjJNT_SLIDE)
         hinge_t = int(mujoco.mjtJoint.mjJNT_HINGE)
-        tips = []
+        pts = []
 
-        for chain, geom_pos_idx in self.chains:
+        for chain, offset_idx in chains:
             pos = zeros((batch, 3), dtype = q_flat.dtype, device = q_flat.device)
             rot = eye_b.clone()
 
@@ -1176,9 +1231,18 @@ class ShadowKinematics(Module):
                         c = rearrange(1. - val.cos(), 'b -> b 1 1')
                         rot = torch.bmm(rot, eye_b + s * self.mats[joint.skew_idx] + c * self.mats[joint.skew_sq_idx])
 
-            tips.append(pos + rot @ self.vecs[geom_pos_idx])
+            pts.append(pos + rot @ self.vecs[offset_idx])
 
-        return unpack(rearrange(stack(tips, dim = 1), 'b (h f) c -> b h f c', h = N_HANDS), '* h f c')
+        return stack(pts, dim = 1)
+
+    def eval_sites(self, q_hand):               # (* 40) -> (* s 3)
+        q_flat, unpack = pack_with_inverse(q_hand, '* d')
+        return unpack(self._eval_chains(q_flat, self.site_chains), '* s c')
+
+    def forward(self, q_hand):                  # (* 40) -> (* 2 5 3)
+        q_flat, unpack = pack_with_inverse(q_hand, '* d')
+        tips = self._eval_chains(q_flat, self.chains)
+        return unpack(rearrange(tips, 'b (h f) c -> b h f c', h = N_HANDS), '* h f c')
 
 # damped least-squares fingertip IK, rollout & rendering
 
@@ -1269,10 +1333,25 @@ class ShadowHandIK:
 def solve_shadow_hand_ik(model, data, hand, active_finger, target_xyz, a_init = None, n_iters = 24):
     return ShadowHandIK(n_iters = n_iters).solve(model, data, hand, active_finger, target_xyz, a_init = a_init)
 
-def rollout_shadow(model, params, step_fn, a_init, total_steps, gen = None, vel_noise_mult = 5.):
-    init_action = to_tensor(a_init).clamp(ACT_LOW, ACT_HIGH)
+def rollout_bimanual(
+    model,
+    params,
+    step_fn,
+    a_init,
+    total_steps,
+    *,
+    hand_dof_start = HAND_DOF_START,
+    n_env_dofs = N_KEYS,
+    act_low = ACT_LOW,
+    act_high = ACT_HIGH,
+    synergy_fn = synergy_2h_to_ctrl_40,
+    gen = None,
+    vel_noise_mult = 5.
+):
+    init_action = to_tensor(a_init).clamp(act_low, act_high)
+    ctrl0 = synergy_fn(init_action)
     data = mujoco.MjData(model)
-    data.qpos[HAND_DOF_START:] = to_numpy(synergy_2h_to_ctrl_40(init_action))
+    data.qpos[hand_dof_start : hand_dof_start + len(ctrl0)] = to_numpy(ctrl0)
     mujoco.mj_forward(model, data)
 
     latency = max(0, params.action_latency)
@@ -1282,21 +1361,24 @@ def rollout_shadow(model, params, step_fn, a_init, total_steps, gen = None, vel_
     rows = []
 
     for step in range(total_steps):
-        q_hand = to_tensor(data.qpos[HAND_DOF_START:])
-        dq_hand = to_tensor(data.qvel[HAND_DOF_START:])
+        q_hand = to_tensor(data.qpos[hand_dof_start:])
+        dq_hand = to_tensor(data.qvel[hand_dof_start:])
         if exists(gen) and params.obs_noise_std > 0.:
-            q_hand = q_hand + torch.randn(N_HAND_DOFS, generator = gen) * params.obs_noise_std
-            dq_hand = dq_hand + torch.randn(N_HAND_DOFS, generator = gen) * (params.obs_noise_std * vel_noise_mult)
+            q_hand = q_hand + torch.randn(q_hand.shape, generator = gen) * params.obs_noise_std
+            dq_hand = dq_hand + torch.randn(dq_hand.shape, generator = gen) * (params.obs_noise_std * vel_noise_mult)
 
-        action = to_tensor(step_fn(step, q_hand, dq_hand, to_tensor(data.qpos[:N_KEYS]), prev_act)).clamp(ACT_LOW, ACT_HIGH)
+        action = to_tensor(step_fn(step, q_hand, dq_hand, to_tensor(data.qpos[:n_env_dofs]), prev_act)).clamp(act_low, act_high)
         prev_act = action
         delay_queue.append(action)
 
-        data.ctrl[:] = to_numpy(synergy_2h_to_ctrl_40(delay_queue[0], finger_bias_10 = finger_bias))
+        data.ctrl[:] = to_numpy(synergy_fn(delay_queue[0], finger_bias_10 = finger_bias))
         mujoco.mj_step(model, data, nstep = SUBSTEPS)
-        rows.append((action, to_tensor(data.qpos), to_tensor(data.qvel), to_tensor(data.qpos[:N_KEYS])))
+        rows.append((action, to_tensor(data.qpos), to_tensor(data.qvel), to_tensor(data.qpos[:n_env_dofs])))
 
     return RolloutTrace(*(stack(col) for col in zip(*rows)))
+
+def rollout_shadow(model, params, step_fn, a_init, total_steps, gen = None, vel_noise_mult = 5.):
+    return rollout_bimanual(model, params, step_fn, a_init, total_steps, gen = gen, vel_noise_mult = vel_noise_mult)
 
 def render_shadow_frames(model, qpos_seq, camera = 'cam_top', width = 384, height = 288, stride = 2, max_steps = None):
     qpos_np = to_numpy(qpos_seq)
@@ -2408,18 +2490,24 @@ def apply_proposal_to_edits(
     hit_clamp = (1., 2.5),
     extra_clamp = (1., 3.2),
     ang_clamp = (0.065, 0.094),
+    target_ang_scale = 1.,
     xy_clamp = (-0.006, 0.006),
+    x_clamp = None,
+    y_clamp = None,
     z_clamp = (0., 0.005),
     weight_clamp = (1., 4.)
 ):
     applied = 0
+    xc = default(x_clamp, xy_clamp)
+    yc = default(y_clamp, xy_clamp)
     for edit in proposal.sim_edits:
         idx = edit.event_idx
         if 0 <= idx < edits.n_events:
             edits.event_hit_boost[idx] = (edits.event_hit_boost[idx] * edit.hit_boost_mult).clamp(*hit_clamp)
             edits.event_extra_boost[idx] = (edits.event_extra_boost[idx] * edit.extra_boost_mult).clamp(*extra_clamp)
-            edits.event_target_ang[idx] = (edits.event_target_ang[idx] + edit.target_ang_delta_rad).clamp(*ang_clamp)
-            edits.event_xy_nudge[idx] = (edits.event_xy_nudge[idx] + tensor(edit.xy_nudge_mm) / 1000.).clamp(*xy_clamp)
+            edits.event_target_ang[idx] = (edits.event_target_ang[idx] + edit.target_ang_delta_rad * target_ang_scale).clamp(*ang_clamp)
+            edits.event_xy_nudge[idx, 0] = (edits.event_xy_nudge[idx, 0] + edit.xy_nudge_mm[0] / 1000.).clamp(*xc)
+            edits.event_xy_nudge[idx, 1] = (edits.event_xy_nudge[idx, 1] + edit.xy_nudge_mm[1] / 1000.).clamp(*yc)
             edits.event_z_nudge[idx] = (edits.event_z_nudge[idx] + edit.z_nudge_mm / 1000.).clamp(*z_clamp)
             edits.event_sample_weight[idx] = (edits.event_sample_weight[idx] * edit.sample_weight_mult).clamp(*weight_clamp)
             applied += 1
@@ -2505,13 +2593,39 @@ def pack_sim_context(world_params, pos_scale = 100., yaw_scale = 25., lat_scale 
     ), dim = -1)
     return cat((global_ctx, world_params['finger_bias'] * bias_scale), dim = -1)
 
-def _transform_strike_pos(base_strike, world_params):
-    cos_y, sin_y = world_params['piano_yaw'].cos(), world_params['piano_yaw'].sin()
+def transform_frame_points(base_pts, dx, dy, dz, yaw, origin = None):
+    """Transform nominal world target points (N, 3) under batched frame shift (dx, dy, dz, yaw)."""
+    if exists(origin):
+        orig = to_tensor(origin, dtype = base_pts.dtype).to(base_pts.device)
+        rel = base_pts - orig
+    else:
+        orig = zeros(3, dtype = base_pts.dtype, device = base_pts.device)
+        rel = base_pts
+    cos_y, sin_y = yaw.cos(), yaw.sin()
     rot_xy = stack((stack((cos_y, -sin_y), dim = -1), stack((sin_y, cos_y), dim = -1)), dim = -2)
-    xy = einsum(rot_xy, base_strike[:, :2], 'w i j, k j -> w k i')
-    z = repeat(base_strike[:, 2:3], 'k c -> w k c', w = len(cos_y))
-    offset = stack((world_params['piano_dx'], world_params['piano_dy'], world_params['piano_dz']), dim = -1)
+    xy = einsum(rot_xy, rel[:, :2], 'w i j, k j -> w k i')
+    z = repeat(rel[:, 2:3], 'k c -> w k c', w = len(cos_y))
+    offset = stack((dx, dy, dz), dim = -1) + orig
     return einx.add('w k c, w c -> w k c', cat((xy, z), dim = -1), offset)
+
+def world_to_frame_points(world_pts, dx, dy, dz, yaw, origin = (0., 0., 0.)):
+    """Inverse of `transform_frame_points`: map world points (..., 3) into shifted/rotated frame local coords."""
+    pts = to_tensor(world_pts)
+    frame_origin = tensor(
+        [origin[0] + dx, origin[1] + dy, origin[2] + dz],
+        dtype = pts.dtype, device = pts.device
+    )
+    rel = pts - frame_origin
+    cos_y, sin_y = math.cos(-yaw), math.sin(-yaw)
+    loc_x = cos_y * rel[..., 0] - sin_y * rel[..., 1]
+    loc_y = sin_y * rel[..., 0] + cos_y * rel[..., 1]
+    return stack((loc_x, loc_y, rel[..., 2]), dim = -1)
+
+def _transform_strike_pos(base_strike, world_params):
+    return transform_frame_points(
+        base_strike, world_params['piano_dx'], world_params['piano_dy'],
+        world_params['piano_dz'], world_params['piano_yaw']
+    )
 
 class RewardWeights:
     progress = 11.
@@ -2876,10 +2990,17 @@ class BimanualShadowActorCritic(Module):
 
         return step_fn
 
-def train_bc(
+def train_bimanual_bc(
     policy,
     sched,
-    recon_key_pos,
+    model,
+    *,
+    hand_dof_start = HAND_DOF_START,
+    n_env_dofs = N_KEYS,
+    act_low = ACT_LOW,
+    act_high = ACT_HIGH,
+    synergy_fn = synergy_2h_to_ctrl_40,
+    act_to_norm_fn = act_to_norm,
     epochs = 60,
     lr = 3e-3,
     num_worlds = 16,
@@ -2890,12 +3011,13 @@ def train_bc(
 ):
     torch.manual_seed(seed)
     gen = make_generator(seed)
-    model = build_shadow_model(key_positions_override = recon_key_pos)
     engine = BatchedEngine(model, nworld = num_worlds)
 
+    ctrl0 = synergy_fn(sched.a_retarget_t[0])
+    n_ctrl = len(ctrl0)
     q0 = zeros((num_worlds, model.nq))
-    q_noise = torch.randn((num_worlds, N_HAND_DOFS), generator = gen) * init_q_noise
-    q0[:, HAND_DOF_START:] = synergy_2h_to_ctrl_40(sched.a_retarget_t[0]) + q_noise
+    q_noise = torch.randn((num_worlds, n_ctrl), generator = gen) * init_q_noise
+    q0[:, hand_dof_start : hand_dof_start + n_ctrl] = ctrl0 + q_noise
     engine.set_state(to_numpy(q0), to_numpy(zeros((num_worlds, model.nv))))
 
     obs_list = []
@@ -2905,15 +3027,17 @@ def train_bc(
     with torch.no_grad():
         for step in range(sched.total_steps):
             qpos_np, qvel_np = engine.get_state()
+            qpos_t, qvel_t = to_tensor(qpos_np), to_tensor(qvel_np)
+            state = cat((qpos_t[:, hand_dof_start:], qvel_t[:, hand_dof_start:], qpos_t[:, :n_env_dofs]), dim = -1)
             step_idx = full((num_worlds,), step, dtype = torch.long)
-            obs_list.append(sched.build_obs(step_idx, _pack_state(to_tensor(qpos_np), to_tensor(qvel_np)), prev_act))
+            obs_list.append(sched.build_obs(step_idx, state, prev_act))
 
             target_act = sched.a_retarget_t[step]
-            target_norm = zeros(N_ACT) if sched.use_human_prior else act_to_norm(target_act)
+            target_norm = zeros(N_ACT) if sched.use_human_prior else act_to_norm_fn(target_act)
             act_list.append(repeat(target_norm, 'a -> w a', w = num_worlds))
 
-            noisy_act = (target_act + torch.randn((num_worlds, N_ACT), generator = gen) * act_noise).clamp(ACT_LOW, ACT_HIGH)
-            engine.step(ctrl = mx.array(to_numpy(synergy_2h_to_ctrl_40(noisy_act))), substeps = SUBSTEPS)
+            noisy_act = (target_act + torch.randn((num_worlds, N_ACT), generator = gen) * act_noise).clamp(act_low, act_high)
+            engine.step(ctrl = mx.array(to_numpy(synergy_fn(noisy_act))), substeps = SUBSTEPS)
             prev_act = noisy_act
 
     obs_all = cat(obs_list, dim = 0)
@@ -2932,6 +3056,25 @@ def train_bc(
         final_loss = sum(losses) / max(1, len(losses))
 
     return dict(bc_mse = final_loss, bc_samples = size(obs_all, '[n] d'))
+
+def train_bc(
+    policy,
+    sched,
+    recon_key_pos,
+    epochs = 60,
+    lr = 3e-3,
+    num_worlds = 16,
+    batch_size = 512,
+    init_q_noise = 0.006,
+    act_noise = 0.004,
+    seed = 0
+):
+    model = build_shadow_model(key_positions_override = recon_key_pos)
+    return train_bimanual_bc(
+        policy, sched, model,
+        epochs = epochs, lr = lr, num_worlds = num_worlds, batch_size = batch_size,
+        init_q_noise = init_q_noise, act_noise = act_noise, seed = seed
+    )
 
 def evaluate_in_sim(
     policy,
@@ -3227,6 +3370,46 @@ class SuperMimicCoTrainer:
 
 # parallel Metal GPU PPO trainer
 
+def ppo_step_update(
+    policy,
+    optimizer,
+    batch,
+    *,
+    gamma = 0.985,
+    gae_lam = 0.95,
+    ppo_epochs = 3,
+    minibatch = 2048,
+    eps_clip = 0.2,
+    value_loss_coef = 0.5,
+    ent_coef = 0.00015,
+    max_grad_norm = 0.6
+):
+    values = cat((batch.val, rearrange(batch.v_final, 'b -> b 1')), dim = 1)
+    gae = calc_gae(
+        batch.rew, values,
+        masks = 1. - batch.done, gamma = gamma, lam = gae_lam, return_advantages = True
+    )
+
+    obs_flat = rearrange(batch.obs, 'b h d -> (b h) d')
+    act_flat = rearrange(batch.act, 'b h a -> (b h) a')
+    logp_flat = rearrange(batch.logp, 'b h -> (b h)')
+    val_flat = rearrange(batch.val, 'b h -> (b h)')
+    ret_flat = rearrange(gae.returns, 'b h -> (b h)')
+    adv_flat = rearrange(gae.advantages, 'b h -> (b h)')
+    params = list(policy.parameters())
+
+    policy.train()
+    for _ in range(ppo_epochs):
+        for idx in iter_minibatches(size(obs_flat, '[n] d'), minibatch):
+            logp_new, val_new, entropy = policy.evaluate(obs_flat[idx], act_flat[idx])
+            actor_loss = ppo_actor_loss(
+                logp_new, logp_flat[idx], adv_flat[idx],
+                eps_clip = eps_clip, normalize_advantages = True
+            ).mean()
+            value_loss = clipped_value_loss_fn(val_new, val_flat[idx], ret_flat[idx], clip = eps_clip)
+            loss = actor_loss + value_loss_coef * value_loss - ent_coef * entropy.mean()
+            step_optimizer(optimizer, loss, params, max_norm = max_grad_norm)
+
 class PPOTrainer:
     nworld = 256
     horizon = 56
@@ -3373,31 +3556,13 @@ class PPOTrainer:
         return batch, wm_rollout, hit_steps / max(1., active_steps), extra_steps / (w * horizon)
 
     def ppo_update(self, batch):
-        values = cat((batch.val, rearrange(batch.v_final, 'b -> b 1')), dim = 1)
-        gae = calc_gae(
-            batch.rew, values,
-            masks = 1. - batch.done, gamma = self.gamma, lam = self.gae_lam, return_advantages = True
+        ppo_step_update(
+            self.policy, self.optimizer, batch,
+            gamma = self.gamma, gae_lam = self.gae_lam,
+            ppo_epochs = self.ppo_epochs, minibatch = self.minibatch,
+            eps_clip = self.eps_clip, value_loss_coef = self.value_loss_coef,
+            ent_coef = self.ent_coef, max_grad_norm = self.max_grad_norm
         )
-
-        obs_flat = rearrange(batch.obs, 'b h d -> (b h) d')
-        act_flat = rearrange(batch.act, 'b h a -> (b h) a')
-        logp_flat = rearrange(batch.logp, 'b h -> (b h)')
-        val_flat = rearrange(batch.val, 'b h -> (b h)')
-        ret_flat = rearrange(gae.returns, 'b h -> (b h)')
-        adv_flat = rearrange(gae.advantages, 'b h -> (b h)')
-        params = list(self.policy.parameters())
-
-        self.policy.train()
-        for _ in range(self.ppo_epochs):
-            for idx in iter_minibatches(size(obs_flat, '[n] d'), self.minibatch):
-                logp_new, val_new, entropy = self.policy.evaluate(obs_flat[idx], act_flat[idx])
-                actor_loss = ppo_actor_loss(
-                    logp_new, logp_flat[idx], adv_flat[idx],
-                    eps_clip = self.eps_clip, normalize_advantages = True
-                ).mean()
-                value_loss = clipped_value_loss_fn(val_new, val_flat[idx], ret_flat[idx], clip = self.eps_clip)
-                loss = actor_loss + self.value_loss_coef * value_loss - self.ent_coef * entropy.mean()
-                step_optimizer(self.optimizer, loss, params, max_norm = self.max_grad_norm)
 
     def train(self, iters = 65):
         use_supermimic = exists(self.cotrainer)
