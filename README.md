@@ -56,3 +56,14 @@ $ uv run train_shadow_violin.py
     url     = {https://persimlabs.ai/blog/announcement/}
 }
 ```
+
+```bibtex
+@article{acp2026humanoid,
+    title   = {Humanoid Mobility via Attention-based Contacts},
+    author  = {He, Junzhe and Wen, Kehan and Zhang, Chong and Schwarke, Clemens and
+               Zhang, Zewei and Qu, Kaixian and Hu, Siyuan and M{\"u}ller, Matthias and
+               Koltun, Vladlen and Hutter, Marco},
+    journal = {arXiv preprint arXiv:2610.31608},
+    year    = {2026}
+}
+```

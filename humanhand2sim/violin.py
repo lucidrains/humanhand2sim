@@ -44,10 +44,12 @@ from mujoco_warp.mps.robot import BatchedEngine
 
 # humanhand2sim core & audio
 
+from humanhand2sim.contact import BipartiteContactHead, BipartiteContactSpec
 from humanhand2sim.humanhand2sim import (
     ActionDelayBuffer,
     BimanualHandTracker,
     CTRL_DT,
+    DIM_SIM_CONTEXT,
     ExtraContact,
     FailureDigest,
     MissedEvent,
@@ -64,6 +66,7 @@ from humanhand2sim.humanhand2sim import (
     ScoreEval,
     ShadowHandSceneBuilder,
     ShadowKinematics,
+    ShadowVisionRig,
     SignalExtractor,
     SimEditConfig,
     TEMPLATE_ENV,
@@ -212,6 +215,16 @@ VIOLIN_BIAS_DOFS_10 = tensor([18, 6, 9, 12, 15, 23, 27, 30, 33, 36], dtype = tor
 VIOLIN_DIM_STATE = N_VIOLIN_STATE_HAND * 2 + N_VIOLIN_DOFS
 # obs: q_hand+bow(42) + dq_hand+bow(42) + prev_act(28) + violin_q(8) + lh_task(10) + rh_task(10) + ret_now/d1/d2(84) = 224
 VIOLIN_OBS_DIM = VIOLIN_DIM_STATE + N_ACT + N_HANDS * 10 + N_ACT * 3
+VIOLIN_PRIV_DIM = DIM_SIM_CONTEXT + 12
+VIOLIN_CRITIC_OBS_DIM = VIOLIN_OBS_DIM + VIOLIN_PRIV_DIM
+VIOLIN_VISION_FOVY = (32., 34.)
+VIOLIN_STR_OFFSETS = (-1, 0, 1)
+VIOLIN_CONTACT_SPEC = BipartiteContactSpec(
+    num_emb = 6,
+    num_env = 6,
+    env_dim = 8,
+    competitive_groups = ((0, 1, 2), (3, 4, 5))
+)
 
 VIOLIN_PARAM_BOUNDS = (
     ('violin_dx', -0.025, 0.025),
@@ -1993,7 +2006,8 @@ def rollout_violin(model, params, step_fn, a_init, total_steps, gen = None, vel_
         model, params, step_fn, a_init, total_steps,
         hand_dof_start = VIOLIN_HAND_DOF_START, n_env_dofs = N_VIOLIN_DOFS,
         act_low = VIOLIN_ACT_LOW, act_high = VIOLIN_ACT_HIGH,
-        synergy_fn = violin_synergy_2h_to_ctrl_41, gen = gen, vel_noise_mult = vel_noise_mult
+        synergy_fn = violin_synergy_2h_to_ctrl_41, gen = gen, vel_noise_mult = vel_noise_mult,
+        vision_fovy = VIOLIN_VISION_FOVY
     )
     return ViolinRolloutTrace(trace.actions_sent, trace.qpos, trace.qvel, trace.key_angles)
 
@@ -2665,6 +2679,21 @@ def _transform_violin_targets(base_pts, world_params):
         world_params['violin_dz'], world_params['violin_yaw'], origin = VIOLIN_FRAME_POS
     )
 
+def pack_violin_sim_context(world_params, pos_scale = 100., yaw_scale = 25., lat_scale = 0.5, bias_scale = 15.):
+    global_ctx = stack((
+        world_params['violin_dx'] * pos_scale,
+        world_params['violin_dy'] * pos_scale,
+        world_params['violin_dz'] * pos_scale,
+        world_params['violin_yaw'] * yaw_scale,
+        world_params['string_stiffness_scale'] - 1.,
+        world_params['string_damping_scale'] - 1.,
+        world_params['wrist_kp_scale'] - 1.,
+        world_params['finger_kp_scale'] - 1.,
+        world_params['hand_damping_scale'] - 1.,
+        world_params['latency'].float() * lat_scale
+    ), dim = -1)
+    return cat((global_ctx, world_params['finger_bias'] * bias_scale), dim = -1)
+
 class ViolinRewardWeights:
     # Left hand (fingerboard stop + fretless intonation)
     stop_progress = 9.0
@@ -3057,10 +3086,147 @@ class ViolinSchedule(Module):
         ).float().sum().item()
         return reward, hit_cnt, act_cnt, extra_cnt
 
+    def build_critic_obs(self, step_idx, state, prev_act, world_params, world_stops, world_bows, kin, obs = None, sim_ctx = None):
+        """Build asymmetric privileged critic observation: base obs + sim_ctx + true stop/bow tracking errors."""
+        base_obs = obs if exists(obs) else self.build_obs(step_idx, state, prev_act)
+        step_c = step_idx.clamp(0, self.total_steps - 1)
+        ctx = sim_ctx if exists(sim_ctx) else pack_violin_sim_context(world_params)
+
+        q_hand, dq_hand, _ = state.split((N_VIOLIN_STATE_HAND, N_VIOLIN_STATE_HAND, N_VIOLIN_DOFS), dim = -1)
+        tips, bow_pts = kin(q_hand)
+        cur_n = self.cur_note[step_c]
+        cur_s = self.cur_string[step_c]
+        cur_f = self.cur_finger[step_c]
+
+        true_stop = batched_index_select(world_stops, cur_n, dim = 1)
+        tip_f = batched_index_select(tips[:, 0], cur_f.clamp(1, 4), dim = 1)
+        stop_err = ((tip_f - true_stop) * 50.).clamp(-4., 4.)
+
+        bow_frog, bow_tip = bow_pts[:, 0], bow_pts[:, 1]
+        bow_dir = bow_tip - bow_frog
+        bow_dir = bow_dir / bow_dir.norm(dim = -1, keepdim = True).clamp(min = 1e-6)
+        true_bow = batched_index_select(world_bows, cur_s, dim = 1)
+        proj = ((true_bow - bow_frog) * bow_dir).sum(dim = -1).clamp(0., BOW_HAIR_X1 - BOW_HAIR_X0)
+        hair_closest = bow_frog + rearrange(proj, 'b -> b 1') * bow_dir
+        bow_err = ((hair_closest - true_bow) * 50.).clamp(-4., 4.)
+
+        tgt_tang = self.bow_tangents[cur_s]
+        ang_cos = (bow_dir * tgt_tang).sum(dim = -1).clamp(0., 1.)
+        bow_vel = (dq_hand[:, N_DOFS_1H + 1] * tgt_tang[:, 1] + dq_hand[:, N_DOFS_1H + 2] * tgt_tang[:, 2]) * 4.
+        bow_pitch = q_hand[:, N_VIOLIN_HAND_CTRL] * 4.
+        frame_delta = ((true_stop - self.target_stop_pos[step_c]) * 100.).clamp(-4., 4.)
+
+        priv = cat((
+            ctx, stop_err, bow_err,
+            stack((ang_cos, bow_vel.clamp(-4., 4.), bow_pitch.clamp(-4., 4.)), dim = -1),
+            frame_delta
+        ), dim = -1)
+        return cat((base_obs, priv), dim = -1)
+
+    def build_env_tokens(self, step_idx, state):
+        """Deployable local egocentric violin string tokens (B, 6, 8): stop[-1,0,+1], bow[-1,0,+1]."""
+        step_c = step_idx.clamp(0, self.total_steps - 1)
+        vln_q = state[:, 2 * N_VIOLIN_STATE_HAND:]
+        q_stop = vln_q[:, :N_STRINGS]
+        q_bow = vln_q[:, N_STRINGS:]
+        b = step_c.shape[0]
+        dev = state.device
+        offs = tensor(VIOLIN_STR_OFFSETS, dtype = torch.long, device = dev)
+
+        cs = self.cur_string[step_c]
+        ns = self.next_string[step_c]
+        act = self.is_active[step_c]
+        lh_prep = self.is_lh_prep[step_c]
+        is_stop = (self.cur_semi[step_c] > 0).float()
+        bdir = self.cur_bow_dir[step_c]
+        idx = cs[:, None] + offs[None, :]
+        valid = (idx >= 0) & (idx < N_STRINGS)
+        idx_c = idx.clamp(0, N_STRINGS - 1)
+        is_zero = (offs == 0).float()[None, :].expand(b, -1)
+        is_nxt = (idx == ns[:, None]).float() * valid.float()
+
+        stop_tok = stack((
+            zeros((b, 3), device = dev),
+            offs.float()[None, :].expand(b, -1),
+            valid.float(),
+            (q_stop.gather(1, idx_c) * self.obs_str_scale * valid.float()).clamp(*self.obs_str_clip),
+            is_zero * lh_prep[:, None] * is_stop[:, None],
+            is_stop[:, None].expand(b, 3),
+            bdir[:, None].expand(b, 3),
+            is_nxt
+        ), dim = -1)
+
+        bow_tok = stack((
+            ones((b, 3), device = dev),
+            offs.float()[None, :].expand(b, -1),
+            valid.float(),
+            (q_bow.gather(1, idx_c) * self.obs_str_scale * valid.float()).clamp(*self.obs_str_clip),
+            is_zero * act[:, None],
+            is_stop[:, None].expand(b, 3),
+            bdir[:, None].expand(b, 3),
+            is_nxt
+        ), dim = -1)
+
+        return cat((stop_tok, bow_tok), dim = 1)
+
+    def extract_bipartite_contacts(self, step_idx, state, world_params, kin):
+        """Privileged physical contacts: emb (W, 6) [lh_f1..4, bow_clean, bow_over], env (W, 6), pairs (W, 6, 6)."""
+        step_c = step_idx.clamp(0, self.total_steps - 1)
+        q_hand = state[:, :N_VIOLIN_STATE_HAND]
+        vln_q = state[:, 2 * N_VIOLIN_STATE_HAND:]
+        q_stop = vln_q[:, :N_STRINGS]
+        q_bow = vln_q[:, N_STRINGS:]
+        w = step_c.shape[0]
+
+        tips, _ = kin(q_hand)
+        frame_shift = stack((world_params['violin_dx'], world_params['violin_dy'], world_params['violin_dz']), dim = -1)
+        rel = tips[:, 0, 1:5] - tensor(VIOLIN_FRAME_POS) - frame_shift[:, None, :]
+        cy, sy = (-world_params['violin_yaw']).cos()[:, None], (-world_params['violin_yaw']).sin()[:, None]
+        fx = cy * rel[..., 0] - sy * rel[..., 1]
+        fy = sy * rel[..., 0] + cy * rel[..., 1]
+        fz = rel[..., 2]
+
+        str_y = tensor(FB_STRING_Y, dtype = torch.float32)
+        sz = FB_STRING_Z - q_stop[:, None, :]
+        rdist = torch.hypot(fy[:, :, None] - str_y[None, None, :], fz[:, :, None] - sz)
+        f_str = (
+            (rdist <= STOP_COL_RAD + 0.008)
+            & (fx[:, :, None] >= FB_START_X - 0.006)
+            & (fx[:, :, None] <= NUT_X + 0.008)
+            & (q_stop[:, None, :] >= STRING_STOP_THRESH)
+        )
+
+        bow_clean_s = (q_bow >= BOW_CONTACT_THRESH) & (q_bow <= BOW_OVERPRESS_THRESH)
+        bow_over_s = q_bow >= BOW_OVERPRESS_THRESH
+
+        emb_c = cat((
+            f_str.any(dim = -1),
+            bow_clean_s.any(dim = -1, keepdim = True),
+            bow_over_s.any(dim = -1, keepdim = True)
+        ), dim = -1).float()
+
+        cs = self.cur_string[step_c]
+        offs = tensor(VIOLIN_STR_OFFSETS, dtype = torch.long)
+        idx = cs[:, None] + offs[None, :]
+        valid = (idx >= 0) & (idx < N_STRINGS)
+        idx_c = idx.clamp(0, N_STRINGS - 1)
+
+        stop_rel = valid & (q_stop.gather(1, idx_c) >= STRING_STOP_THRESH)
+        bow_rel = valid & (q_bow.gather(1, idx_c) >= BOW_CONTACT_THRESH)
+        env_c = cat((stop_rel, bow_rel), dim = -1).float()
+
+        pair_c = zeros((w, 6, 6))
+        idx_f = repeat(idx_c, 'b s -> b f s', f = 4)
+        pair_c[:, :4, :3] = (f_str.gather(2, idx_f) & valid[:, None, :]).float()
+        pair_c[:, 4, 3:6] = (bow_clean_s.gather(1, idx_c) & valid).float()
+        pair_c[:, 5, 3:6] = (bow_over_s.gather(1, idx_c) & valid).float()
+        return emb_c, env_c, pair_c
+
 def train_violin_bc(
     policy,
     sched,
     epochs = 60,
+    planner_epochs = 8,
     lr = 3e-3,
     num_worlds = 16,
     batch_size = 512,
@@ -3068,12 +3234,21 @@ def train_violin_bc(
     act_noise = 0.003,
     seed = 0
 ):
+    model = build_violin_model()
+    extract_fn = None
+    if policy.use_contact_plan:
+        kin = ViolinKinematics(model)
+        nom_wp = sample_violin_world_params(ViolinPhysicsParams(), ViolinDomainRandRange.zero(), num_worlds, gen = make_generator(seed))
+        extract_fn = lambda s_idx, st: sched.extract_bipartite_contacts(s_idx, st, nom_wp, kin)
     return train_bimanual_bc(
-        policy, sched, build_violin_model(),
+        policy, sched, model,
         hand_dof_start = VIOLIN_HAND_DOF_START, n_env_dofs = N_VIOLIN_DOFS,
         act_low = VIOLIN_ACT_LOW, act_high = VIOLIN_ACT_HIGH,
         synergy_fn = violin_synergy_2h_to_ctrl_41, act_to_norm_fn = violin_act_to_norm,
-        epochs = epochs, lr = lr, num_worlds = num_worlds, batch_size = batch_size,
+        vision_fovy = VIOLIN_VISION_FOVY,
+        extract_bipartite_fn = extract_fn,
+        epochs = epochs, planner_epochs = planner_epochs, lr = lr,
+        num_worlds = num_worlds, batch_size = batch_size,
         init_q_noise = init_q_noise, act_noise = act_noise, seed = seed
     )
 
@@ -3129,6 +3304,15 @@ class ViolinPPOTrainer:
     log_every = 15
     verbose = True
     log_prefix = 'ViolinRL'
+    # bipartite embodiment x environment contact anticipation (He et al., 2026 + survival-rl)
+    use_contact_aux = False
+    contact_aux_weight = 0.20
+    contact_num_bins = 4
+    contact_bin_width = 5
+    contact_onset_only = True
+    contact_env_competitive = True
+    contact_aux_lr = 1e-3
+    contact_warmup_iters = 2
 
     def __init__(
         self,
@@ -3138,6 +3322,7 @@ class ViolinPPOTrainer:
         dr,
         edits = None,
         init_log_std = None,
+        contact_head = None,
         seed = 0,
         **overrides
     ):
@@ -3150,6 +3335,23 @@ class ViolinPPOTrainer:
         self.gen = make_generator(seed)
         self.scratch_pose_2h = cat((VIOLIN_NEUTRAL_LH, VIOLIN_NEUTRAL_RH))
 
+        if exists(contact_head):
+            self.contact_head = contact_head
+        elif self.use_contact_aux:
+            with torch.random.fork_rng(devices = []):
+                torch.manual_seed(int(seed) + 7919)
+                self.contact_head = BipartiteContactHead(
+                    ctx_dim = policy.dim_hidden,
+                    spec = VIOLIN_CONTACT_SPEC,
+                    num_bins = self.contact_num_bins,
+                    bin_width = self.contact_bin_width,
+                    onset_only = self.contact_onset_only,
+                    env_competitive = self.contact_env_competitive,
+                    dim_action = policy.act_dim
+                ).to(policy.device)
+        else:
+            self.contact_head = None
+
         if exists(init_log_std):
             with torch.no_grad():
                 policy.log_std.fill_(init_log_std)
@@ -3157,10 +3359,32 @@ class ViolinPPOTrainer:
         self.model = build_violin_model()
         self.kin = ViolinKinematics(self.model)
         self.engine = BatchedEngine(self.model, nworld = self.nworld)
+        self.asymmetric_critic = policy.critic_obs_dim == VIOLIN_CRITIC_OBS_DIM
+        assert policy.critic_obs_dim in (policy.obs_dim, VIOLIN_CRITIC_OBS_DIM), (
+            f'unsupported critic_obs_dim={policy.critic_obs_dim} (expected {policy.obs_dim} or {VIOLIN_CRITIC_OBS_DIM})'
+        )
+        self.vis_rig = None
+        if policy.use_vision:
+            vc = policy.vision_config
+            self.vis_rig = ShadowVisionRig(
+                self.model, self.engine,
+                cameras = vc['cameras'], image_size = vc['image_size'],
+                fovy = default(vc['fovy'], VIOLIN_VISION_FOVY)
+            )
 
         edit_cfg = default(edits, SimEditConfig(sched.n_events, default_target_ang = sched.target_bow_depth))
         self.edit_tensors = edit_cfg.as_tensors('cpu')
-        self.optimizer = torch.optim.Adam(policy.parameters(), lr = self.lr, eps = self.adam_eps)
+        self.actor_opt = torch.optim.Adam(list(policy.rl_actor_parameters()), lr = self.lr, eps = self.adam_eps)
+        self.critic_opt = torch.optim.Adam(list(policy.rl_critic_parameters()), lr = self.lr, eps = self.adam_eps)
+        self.contact_head_opt = (
+            torch.optim.AdamW(self.contact_head.parameters(), lr = self.contact_aux_lr, weight_decay = 1e-4)
+            if exists(self.contact_head) else None
+        )
+        self.planner_opt = (
+            torch.optim.AdamW(list(policy.planner_parameters()), lr = self.contact_aux_lr, weight_decay = 1e-4)
+            if policy.use_contact_plan else None
+        )
+        self._contact_steps = 0
         weights = edit_cfg.event_sample_weight.double().clamp(min = self.min_event_weight)
         self.event_probs = weights / weights.sum()
 
@@ -3168,10 +3392,12 @@ class ViolinPPOTrainer:
         w = self.nworld
         horizon = self.horizon
         total_steps = self.sched.total_steps
+        dev = self.policy.device
         world_stops = _transform_violin_targets(self.sched.note_stop_pos, world_params)
         world_bows = _transform_violin_targets(self.sched.bow_pos_world, world_params)
         finger_bias = world_params['finger_bias']
         latency = world_params['latency']
+        sim_ctx = pack_violin_sim_context(world_params) if self.asymmetric_critic else None
 
         chosen = torch.multinomial(self.event_probs, w, replacement = True, generator = self.gen)
         step_cur = self.sched.event_start_steps[chosen].clamp(max = max(0, total_steps - horizon - 1))
@@ -3191,12 +3417,18 @@ class ViolinPPOTrainer:
         delay_buf = ActionDelayBuffer(a0, latency)
         prev_act = a0.clone()
         steps_buf = []
-        hit_steps = 0.
-        active_steps = 0.
-        extra_steps = 0.
+        critic_obs_buf, vis_buf, env_buf, plan_buf = [], [], [], []
+        emb_c_buf, env_c_buf, pair_c_buf = [], [], []
+        hit_steps = active_steps = extra_steps = 0.
+        record_bipartite = exists(self.contact_head) or self.policy.use_contact_plan
+        record_vis = exists(self.vis_rig)
+        init_emb = init_env = None
 
         with temp_eval(self.policy), torch.no_grad():
             state = _pack_violin_state(*(to_tensor(arr) for arr in self.engine.get_state()))
+            if record_bipartite:
+                init_emb, init_env, _ = self.sched.extract_bipartite_contacts(step_cur, state, world_params, self.kin)
+
             for step_i in range(horizon):
                 obs_state = state
                 if self.dr.obs_noise_std > 0.:
@@ -3208,13 +3440,41 @@ class ViolinPPOTrainer:
                     obs_state[:, N_VIOLIN_STATE_HAND : 2 * N_VIOLIN_STATE_HAND] += dq_noise
 
                 obs = self.sched.build_obs(step_cur, obs_state, prev_act)
-                act_norm, logp, val = self.policy.act(obs)
+                c_obs = (
+                    self.sched.build_critic_obs(
+                        step_cur, state, prev_act, world_params, world_stops, world_bows, self.kin,
+                        obs = obs, sim_ctx = sim_ctx
+                    )
+                    if self.asymmetric_critic else None
+                )
+                vis_obs = self.vis_rig.render_uint8(self.engine) if record_vis else None
+                env_tok = self.sched.build_env_tokens(step_cur, obs_state) if record_bipartite else None
+
+                act_norm, logp, val, pv = self.policy.act(
+                    obs.to(dev),
+                    critic_obs = c_obs.to(dev) if exists(c_obs) else None,
+                    vis = vis_obs.to(dev) if exists(vis_obs) else None,
+                    env_tokens = env_tok.to(dev) if exists(env_tok) else None,
+                    return_plan = True
+                )
+                act_norm, logp, val = act_norm.cpu(), logp.cpu(), val.cpu()
                 act_cmd = self.sched.decode_action(step_cur, act_norm)
 
                 delayed_act = delay_buf.push(act_cmd)
                 ctrl = violin_synergy_2h_to_ctrl_41(delayed_act, finger_bias_10 = finger_bias)
                 self.engine.step(ctrl = mx.array(to_numpy(ctrl)), substeps = SUBSTEPS)
                 next_state = _pack_violin_state(*(to_tensor(arr) for arr in self.engine.get_state()))
+
+                if record_bipartite:
+                    ec, vc, pc = self.sched.extract_bipartite_contacts(step_cur, next_state, world_params, self.kin)
+                    emb_c_buf.append(ec); env_c_buf.append(vc); pair_c_buf.append(pc)
+                    env_buf.append(env_tok)
+                if self.policy.use_contact_plan:
+                    plan_buf.append(pv.cpu())
+                if self.asymmetric_critic:
+                    critic_obs_buf.append(c_obs)
+                if record_vis:
+                    vis_buf.append(vis_obs)
 
                 rew, hits, actives, extras = self.sched.compute_reward(
                     step_cur, next_state, world_stops, world_bows, self.kin, act_cmd, prev_act,
@@ -3229,19 +3489,53 @@ class ViolinPPOTrainer:
                 prev_act = act_cmd
                 step_cur = (step_cur + 1).clamp(max = total_steps - 1)
 
-            v_final = self.policy.value(self.sched.build_obs(step_cur, state, prev_act))
+            final_obs = self.sched.build_obs(step_cur, state, prev_act)
+            final_cobs = (
+                self.sched.build_critic_obs(
+                    step_cur, state, prev_act, world_params, world_stops, world_bows, self.kin,
+                    obs = final_obs, sim_ctx = sim_ctx
+                )
+                if self.asymmetric_critic else final_obs
+            )
+            need_fvis = record_vis and (self.policy.critic_uses_vision or self.policy.use_contact_plan)
+            final_vis = self.vis_rig.render_uint8(self.engine) if need_fvis else None
+            final_vf = self.policy.encode_vision(final_vis.to(dev)) if exists(final_vis) else None
+            final_pv = None
+            if self.policy.use_contact_plan:
+                final_env = self.sched.build_env_tokens(step_cur, state).to(dev)
+                final_pv, _ = self.policy.compute_plan(final_obs.to(dev), final_env, vis_feat = final_vf)
+            v_final = self.policy.value(final_cobs.to(dev), vis_feat = final_vf, plan_vec = final_pv).cpu()
 
-        batch = RolloutBatch(*(stack(col, dim = 1) for col in zip(*steps_buf)), v_final = v_final)
+        batch = RolloutBatch(
+            *(stack(col, dim = 1) for col in zip(*steps_buf)),
+            v_final = v_final,
+            critic_obs = stack(critic_obs_buf, dim = 1) if self.asymmetric_critic else None,
+            vis_obs = stack(vis_buf, dim = 1) if record_vis else None,
+            env_tokens = stack(env_buf, dim = 1) if record_bipartite else None,
+            plan_vec = stack(plan_buf, dim = 1) if self.policy.use_contact_plan else None,
+            emb_contacts = stack(emb_c_buf, dim = 1) if record_bipartite else None,
+            env_contacts = stack(env_c_buf, dim = 1) if record_bipartite else None,
+            pair_contacts = stack(pair_c_buf, dim = 1) if record_bipartite else None,
+            init_emb = init_emb,
+            init_env = init_env
+        )
         return batch, hit_steps / max(1., active_steps), extra_steps / (w * horizon)
 
     def ppo_update(self, batch):
-        ppo_step_update(
-            self.policy, self.optimizer, batch,
+        warmup = self._contact_steps < self.contact_warmup_iters
+        stats = ppo_step_update(
+            self.policy, self.actor_opt, self.critic_opt, batch,
             gamma = self.gamma, gae_lam = self.gae_lam,
             ppo_epochs = self.ppo_epochs, minibatch = self.minibatch,
             eps_clip = self.eps_clip, value_loss_coef = self.value_loss_coef,
-            ent_coef = self.ent_coef, max_grad_norm = self.max_grad_norm
+            ent_coef = self.ent_coef, max_grad_norm = self.max_grad_norm,
+            contact_head = self.contact_head, contact_head_opt = self.contact_head_opt,
+            contact_aux_weight = self.contact_aux_weight, contact_warmup = warmup,
+            planner_opt = self.planner_opt
         )
+        if exists(self.contact_head):
+            self._contact_steps += 1
+        return stats
 
     def train(self, iters = 65):
         steps_per_iter = self.nworld * self.horizon
@@ -3257,14 +3551,15 @@ class ViolinPPOTrainer:
 
         for it in range(iters):
             lr_now = cosine_anneal(self.lr, self.min_lr_frac * self.lr, it / max(1, iters - 1))
-            for group in self.optimizer.param_groups:
-                group['lr'] = lr_now
+            for opt in (self.actor_opt, self.critic_opt):
+                for group in opt.param_groups:
+                    group['lr'] = lr_now
 
             world_params = sample_violin_world_params(self.sim_center, self.dr, self.nworld, gen = self.gen)
             apply_violin_world_params_to_engine(self.engine, self.model, world_params)
 
             batch, hit_rate, extra_rate = self.collect_rollout(world_params)
-            self.ppo_update(batch)
+            c_stats = self.ppo_update(batch)
 
             elapsed = time.perf_counter() - t_start
             mean_rew = batch.rew.mean().item()
@@ -3277,13 +3572,24 @@ class ViolinPPOTrainer:
                 extra_rate = extra_rate,
                 std = self.policy.log_std.exp().mean().item()
             )
+            if exists(c_stats):
+                row |= dict(
+                    contact_loss = round(c_stats.loss, 5),
+                    contact_emb_acc = round(c_stats.emb_acc, 4),
+                    contact_env_acc = round(c_stats.env_acc, 4),
+                    contact_where_acc = round(c_stats.where_acc, 4)
+                )
             history.append(row)
 
             if self.verbose and (divisible_by(it + 1, self.log_every) or it == 0 or it == iters - 1):
+                c_tag = (
+                    f' | c_l={c_stats.loss:.3f} emb={c_stats.emb_acc * 100:.0f}% whr={c_stats.where_acc * 100:.0f}%'
+                    if exists(c_stats) else ''
+                )
                 print(
                     f"  [{self.log_prefix}] iter {it + 1:3d}/{iters} ({elapsed:5.1f}s) | "
                     f"rew={mean_rew:+6.2f} | clean={hit_rate * 100:5.1f}% | "
-                    f"err={extra_rate * 100:4.2f}% | std={row['std']:.3f}",
+                    f"err={extra_rate * 100:4.2f}% | std={row['std']:.3f}{c_tag}",
                     flush = True
                 )
 

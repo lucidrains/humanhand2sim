@@ -1,13 +1,25 @@
+from humanhand2sim.contact import (
+    BipartiteContactHead,
+    BipartiteContactSpec,
+    BipartiteContactStats,
+    BipartiteCrossAttention,
+    bipartite_where_loss,
+    build_bipartite_contact_targets
+)
 from humanhand2sim.humanhand2sim import (
     BimanualShadowActorCritic,
     CompositeSignalJudge,
     DomainRandRange,
     HumanCapture,
+    PIANO_CONTACT_SPEC,
+    PIANO_CRITIC_OBS_DIM,
+    PIANO_PRIV_DIM,
     PPOTrainer,
     PhysicsParams,
     RealToSimAgent,
     ShadowKinematics,
     ShadowRealRobotEnv,
+    ShadowVisionRig,
     SignalEval,
     SignalExtractor,
     SignalJudge,
@@ -17,17 +29,27 @@ from humanhand2sim.humanhand2sim import (
 
 __all__ = (
     'BimanualShadowActorCritic',
+    'BipartiteContactHead',
+    'BipartiteContactSpec',
+    'BipartiteContactStats',
+    'BipartiteCrossAttention',
     'CompositeSignalJudge',
     'DomainRandRange',
     'HumanCapture',
+    'PIANO_CONTACT_SPEC',
+    'PIANO_CRITIC_OBS_DIM',
+    'PIANO_PRIV_DIM',
     'PPOTrainer',
     'PhysicsParams',
     'RealToSimAgent',
     'ShadowKinematics',
     'ShadowRealRobotEnv',
+    'ShadowVisionRig',
     'SignalEval',
     'SignalExtractor',
     'SignalJudge',
     'SuperMimicCoTrainer',
-    'SysIDSolver'
+    'SysIDSolver',
+    'bipartite_where_loss',
+    'build_bipartite_contact_targets'
 )

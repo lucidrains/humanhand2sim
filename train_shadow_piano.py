@@ -46,7 +46,10 @@ from torch import zeros
 from torch_einops_utils import format_table
 
 from humanhand2sim import (
+    PIANO_CONTACT_SPEC,
+    PIANO_CRITIC_OBS_DIM,
     BimanualShadowActorCritic,
+    BipartiteContactHead,
     DomainRandRange,
     PhysicsParams,
     RealToSimAgent,
@@ -60,6 +63,7 @@ from humanhand2sim.humanhand2sim import (
     MIDDLE_C_KEY_IDX,
     N_KEYS,
     NOTE_NAMES,
+    OBS_DIM,
     BimanualSchedule,
     SimEditConfig,
     apply_proposal_to_edits,
@@ -249,6 +253,22 @@ def train(
     stage3_iters = 45,
     realsim_model = 'mock:qwen2.5-72b',
     use_supermimic = False,
+    use_vision = False,
+    asymmetric_critic = False,
+    critic_uses_vision = False,
+    vision_size = (24, 32),
+    vision_dim = 32,
+    vision_depth = 2,
+    vision_dim_out = 64,
+    device = 'cpu',
+    use_contact_aux = False,
+    use_contact_plan = False,
+    contact_aux_weight = 0.20,
+    contact_num_bins = 4,
+    contact_bin_width = 5,
+    contact_onset_only = True,
+    contact_env_competitive = True,
+    contact_aux_lr = 1e-3,
     resume = False,
     seed = 42,
     # clip & architecture
@@ -308,12 +328,50 @@ def train(
     realsim_agent = RealToSimAgent(model_spec = realsim_model)
     sysid = SysIDSolver(n_candidates = sysid_candidates, n_generations = sysid_generations)
     cotrainer = SuperMimicCoTrainer(stop_frac = supermimic_stop_frac) if use_supermimic else None
-    policy = BimanualShadowActorCritic(hidden = policy_hidden, init_log_std = bc_log_std)
+    critic_obs_dim = PIANO_CRITIC_OBS_DIM if asymmetric_critic else OBS_DIM
 
+    def make_policy(init_log_std = bc_log_std):
+        return BimanualShadowActorCritic(
+            obs_dim = OBS_DIM,
+            critic_obs_dim = critic_obs_dim,
+            hidden = policy_hidden,
+            init_log_std = init_log_std,
+            use_vision = use_vision,
+            vision_image_size = vision_size,
+            vision_dim = vision_dim,
+            vision_depth = vision_depth,
+            vision_dim_out = vision_dim_out,
+            critic_uses_vision = critic_uses_vision,
+            contact_plan_spec = PIANO_CONTACT_SPEC if use_contact_plan else None,
+            plan_num_bins = contact_num_bins,
+            plan_bin_width = contact_bin_width,
+            plan_onset_only = contact_onset_only
+        ).to(device)
+
+    policy = make_policy(init_log_std = bc_log_std)
+    contact_head = None
+    if use_contact_aux:
+        contact_head = BipartiteContactHead(
+            ctx_dim = policy.dim_hidden,
+            spec = PIANO_CONTACT_SPEC,
+            num_bins = contact_num_bins,
+            bin_width = contact_bin_width,
+            onset_only = contact_onset_only,
+            env_competitive = contact_env_competitive,
+            dim_action = policy.act_dim
+        ).to(device)
+
+    c_desc = (
+        f'bipartite(aux={use_contact_aux}, plan={use_contact_plan}, comp={contact_env_competitive}, '
+        f'{contact_num_bins}x{contact_bin_width}, w={contact_aux_weight})'
+        if (use_contact_aux or use_contact_plan) else 'False'
+    )
     print(
         f'Human2Sim: {duration_s:.1f}s ({num_notes} notes: LH={capture.n_lh_notes}, RH={capture.n_rh_notes}, '
         f'NCC={kb.ncc_score:.3f}, ceiling={sound_ideal.similarity * 100:.1f}%)\n'
-        f'Real->Sim Agent: {realsim_agent.resolved_label} (mocked={realsim_agent.is_mocked}) | SuperMimic: {use_supermimic}',
+        f'Real->Sim Agent: {realsim_agent.resolved_label} (mocked={realsim_agent.is_mocked}) | '
+        f'VisionSimba: {use_vision} | AsymCritic: {asymmetric_critic} ({critic_obs_dim}D) | '
+        f'SuperMimic: {use_supermimic} | Contact: {c_desc}',
         flush = True
     )
 
@@ -374,15 +432,23 @@ def train(
             nworld = nworld, horizon = ppo_horizon, iters = stage2_iters, lr = stage2_lr,
             ppo_epochs = ppo_epochs, prior_weight = stage2_prior, ent_coef = stage2_ent,
             init_log_std = stage2_log_std, select_best_in_sim = True,
-            supermimic_cotrainer = cotrainer, seed = seed + 1, log_prefix = 'Stage2-RL'
+            supermimic_cotrainer = cotrainer, contact_head = contact_head,
+            contact_aux_weight = contact_aux_weight, contact_aux_lr = contact_aux_lr,
+            seed = seed + 1, log_prefix = 'Stage2-RL'
         )
         sim_eval, report, gap, sound = eval_policy(
             policy, sched, nominal_params, 'T02', measure_gap = True, wav_out = out_dir / 'fur_elise_T02_rl_dr.wav'
         )
-        return dict(weights = copy.deepcopy(policy.state_dict()), sim_eval = sim_eval, report = report, gap = gap, sound = sound)
+        return dict(
+            weights = copy.deepcopy(policy.state_dict()),
+            contact_head = copy.deepcopy(contact_head.state_dict()) if exists(contact_head) else None,
+            sim_eval = sim_eval, report = report, gap = gap, sound = sound
+        )
 
     stage2 = cached('stage2_t02.pt', run_stage2)
     policy.load_state_dict(stage2['weights'])
+    if exists(contact_head) and exists(stage2.get('contact_head')):
+        contact_head.load_state_dict(stage2['contact_head'])
     t02_weights = copy.deepcopy(policy.state_dict())
     log_eval_row('T02 [RL + DR]', num_notes, stage2['sim_eval'], stage2['report'], stage2['sound'], stage2['gap'])
 
@@ -429,6 +495,8 @@ def train(
                 iters = stage3_iters + spec['iters_offset'], lr = spec['lr'], ppo_epochs = ppo_epochs,
                 prior_weight = 0., ent_coef = spec['ent_coef'], init_log_std = spec['init_log_std'],
                 select_best_in_sim = True, supermimic_cotrainer = cotrainer,
+                contact_head = contact_head, contact_aux_weight = contact_aux_weight,
+                contact_aux_lr = contact_aux_lr, contact_warmup_iters = 0,
                 seed = seed + 100 + r_idx, log_prefix = f'Stage3-R{r_idx}'
             )
             is_final = spec['name'] == 'T05'
@@ -440,6 +508,7 @@ def train(
             )
             return dict(
                 weights = copy.deepcopy(policy.state_dict()),
+                contact_head = copy.deepcopy(contact_head.state_dict()) if exists(contact_head) else None,
                 cur_params = next_params.copy(),
                 edits = next_edits,
                 sim_eval = sim_eval, report = report, gap = gap, sound = sound,
@@ -452,6 +521,8 @@ def train(
 
         ckpt = cached(f"stage3_r{r_idx}_{spec['name'].lower()}.pt", run_round)
         policy.load_state_dict(ckpt['weights'])
+        if exists(contact_head) and exists(ckpt.get('contact_head')):
+            contact_head.load_state_dict(ckpt['contact_head'])
         cur_params = ckpt['cur_params']
         edits = ckpt['edits']
         last_report = ckpt['report']
@@ -504,7 +575,7 @@ def train(
     for spec in ABLATIONS:
         def run_ablation():
             ab_sched = sched if spec['use_prior'] else sched_noprior
-            ab_policy = BimanualShadowActorCritic(hidden = policy_hidden, init_log_std = spec['init_log_std'])
+            ab_policy = make_policy(init_log_std = spec['init_log_std'])
             if exists(spec['init_from']):
                 ab_policy.load_state_dict(init_weights[spec['init_from']])
 
@@ -555,6 +626,15 @@ def train(
         total_elapsed_s = round(total_elapsed, 1),
         nworld_metal_gpu = nworld,
         use_supermimic = bool(use_supermimic),
+        use_vision = bool(use_vision),
+        asymmetric_critic = bool(asymmetric_critic),
+        use_contact_aux = bool(use_contact_aux),
+        use_contact_plan = bool(use_contact_plan),
+        contact_config = dict(
+            weight = contact_aux_weight, num_bins = contact_num_bins,
+            bin_width = contact_bin_width, onset_only = contact_onset_only,
+            env_competitive = contact_env_competitive
+        ) if (use_contact_aux or use_contact_plan) else None,
         realsim_agent_model = realsim_agent.resolved_label,
         realsim_agent_mocked = realsim_agent.is_mocked,
         real_human2sim = h2s_metrics,
@@ -696,6 +776,10 @@ def main(
     realsim_model = 'mock:qwen2.5-72b',
     list_realsim_models = False,
     use_supermimic = False,
+    use_vision = False,
+    asymmetric_critic = False,
+    use_contact_aux = False,
+    use_contact_plan = False,
     benchmark = False,
     resume = False,
     seed = 42,
@@ -711,6 +795,8 @@ def main(
         data = data, out = out, nworld = nworld,
         stage2_iters = stage2_iters, stage3_iters = stage3_iters,
         realsim_model = realsim_model, use_supermimic = use_supermimic,
+        use_vision = use_vision, asymmetric_critic = asymmetric_critic,
+        use_contact_aux = use_contact_aux, use_contact_plan = use_contact_plan,
         resume = resume, seed = seed, **kwargs
     )
 

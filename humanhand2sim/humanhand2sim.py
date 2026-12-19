@@ -7,6 +7,7 @@ import time
 import subprocess
 import urllib.request
 from pathlib import Path
+from itertools import chain
 from collections import deque
 from typing import Any, NamedTuple
 from dataclasses import asdict, dataclass, field, replace
@@ -21,7 +22,7 @@ from jinja2 import Environment, PackageLoader
 import torch
 from torch import Tensor, arange, cat, eye, full, is_tensor, ones, stack, tensor, where, zeros
 import torch.nn.functional as F
-from torch.nn import Linear, Module, Parameter, Tanh, init
+from torch.nn import Linear, Module, Parameter, RMSNorm, Tanh, init
 from torch.nn.utils import clip_grad_norm_, clip_grad_value_
 from torch.distributions import Normal
 
@@ -52,7 +53,7 @@ from torch_einops_utils.shape import size
 
 # rl & mlps
 
-from x_mlps_pytorch import MLP
+from x_mlps_pytorch import MLP, VisionSimba
 from x_ppo import calc_gae, clipped_value_loss_fn, ppo_actor_loss
 from supermimic_pytorch import (
     WorldModel,
@@ -61,6 +62,13 @@ from supermimic_pytorch import (
     action_smoothness_penalty,
     median_clip_rollout_losses,
     project_conflicting_grads
+)
+from humanhand2sim.contact import (
+    BipartiteContactHead,
+    BipartiteContactSpec,
+    BipartiteContactStats,
+    build_bipartite_contact_targets,
+    mean_bipartite_stats
 )
 
 # physics & vision
@@ -72,6 +80,7 @@ import mlx.core as mx
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
+from mujoco_warp.mps.render import SUPPORTED_GEOM_TYPES
 from mujoco_warp.mps.robot import BatchedEngine
 
 # real-to-sim agent
@@ -139,6 +148,20 @@ FINGER_ACT_IDXS = tensor([*range(5, 20), *range(25, 40)], dtype = torch.long)
 DIM_STATE = N_HAND_DOFS * 2 + N_KEYS
 DIM_SIM_CONTEXT = 10 + N_FINGERS_TOTAL
 OBS_DIM = DIM_STATE + N_ACT + N_HANDS * 10 + N_ACT * 3
+PIANO_PRIV_DIM = DIM_SIM_CONTEXT + N_HANDS * 6
+PIANO_CRITIC_OBS_DIM = OBS_DIM + PIANO_PRIV_DIM
+
+DEFAULT_VISION_CAMERAS = ('cam_top', 'cam_hero')
+DEFAULT_VISION_SIZE = (24, 32)
+PIANO_VISION_FOVY = (44., 42.)
+PIANO_KEY_OFFSETS = (-2, -1, 0, 1, 2)
+PIANO_GRAZE_THRESH = 0.025
+PIANO_CONTACT_SPEC = BipartiteContactSpec(
+    num_emb = N_FINGERS_TOTAL,
+    num_env = 12,
+    env_dim = 8,
+    competitive_groups = ((0, 1, 2, 3, 4, 5), (6, 7, 8, 9, 10, 11))
+)
 
 PARAM_BOUNDS = (
     ('piano_dx', -0.025, 0.025),
@@ -193,8 +216,8 @@ def yaw_to_quat(yaw):
 def run_quiet(cmd):
     subprocess.run(cmd, check = True, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL)
 
-def iter_minibatches(num_samples, batch_size):
-    perm = torch.randperm(num_samples)
+def iter_minibatches(num_samples, batch_size, gen = None):
+    perm = torch.randperm(num_samples, generator = gen) if exists(gen) else torch.randperm(num_samples)
     for start in range(0, num_samples, batch_size):
         yield perm[start : start + batch_size]
 
@@ -1333,6 +1356,106 @@ class ShadowHandIK:
 def solve_shadow_hand_ik(model, data, hand, active_finger, target_xyz, a_init = None, n_iters = 24):
     return ShadowHandIK(n_iters = n_iters).solve(model, data, hand, active_finger, target_xyz, a_init = a_init)
 
+# batched Metal GPU multi-view camera rig (VisionSimba visual observations)
+
+LH_TIP_VISION_RGB = (
+    (0.10, 0.85, 0.95),
+    (0.15, 0.65, 0.98),
+    (0.18, 0.92, 0.68),
+    (0.32, 0.50, 0.98),
+    (0.55, 0.88, 0.98)
+)
+RH_TIP_VISION_RGB = (
+    (0.98, 0.30, 0.25),
+    (0.98, 0.58, 0.16),
+    (0.98, 0.84, 0.18),
+    (0.95, 0.34, 0.68),
+    (0.98, 0.48, 0.45)
+)
+VISION_EXCLUDE_PREFIXES = (
+    'gk_col', 'g_stop_col', 'g_bow_col', 'bow_stick_col', 'bow_frog_col', 'rh_bow_hair_col'
+)
+
+class ShadowVisionRig:
+    """World-batched Metal/MLX multi-view camera renderer for VisionSimba observations."""
+
+    def __init__(
+        self,
+        model,
+        engine,
+        *,
+        cameras = DEFAULT_VISION_CAMERAS,
+        image_size = DEFAULT_VISION_SIZE,
+        fovy = PIANO_VISION_FOVY,
+        exclude_prefixes = VISION_EXCLUDE_PREFIXES,
+        ambient = 0.42,
+        diffuse = 0.52,
+        headlight = 0.16
+    ):
+        height, width = image_size if isinstance(image_size, (tuple, list)) else (image_size, image_size)
+        self.cameras = tuple(cameras) if isinstance(cameras, (tuple, list)) else (cameras,)
+        self.image_size = (int(height), int(width))
+        self.num_views = len(self.cameras)
+        self.fovy = fovy
+
+        geom_ids = []
+        rgba_rows = []
+        for gid in range(model.ngeom):
+            if int(model.geom_type[gid]) not in SUPPORTED_GEOM_TYPES:
+                continue
+            gname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ''
+            if any(gname.startswith(pref) for pref in exclude_prefixes):
+                continue
+
+            if gname.startswith('lh_tip_col_'):
+                rgb = LH_TIP_VISION_RGB[int(gname.split('_')[-1]) % N_FINGERS]
+                rgba = np.array([*rgb, 1.0], dtype = np.float32)
+            elif gname.startswith('rh_tip_col_'):
+                rgb = RH_TIP_VISION_RGB[int(gname.split('_')[-1]) % N_FINGERS]
+                rgba = np.array([*rgb, 1.0], dtype = np.float32)
+            else:
+                mat_id = int(model.geom_matid[gid])
+                rgba = (
+                    np.asarray(model.mat_rgba[mat_id], dtype = np.float32)
+                    if mat_id >= 0 else np.asarray(model.geom_rgba[gid], dtype = np.float32)
+                )
+                if rgba[3] <= 0.01:
+                    continue
+
+            geom_ids.append(gid)
+            rgba_rows.append(rgba)
+
+        geom_rgba = np.stack(rgba_rows, axis = 0) if rgba_rows else np.zeros((0, 4), dtype = np.float32)
+        cam_arg = self.cameras if len(self.cameras) > 1 else self.cameras[0]
+        fovy_arg = fovy
+        if isinstance(fovy, (tuple, list)) and len(self.cameras) == 1:
+            fovy_arg = fovy[0]
+
+        self.renderer = engine.make_renderer(
+            model,
+            camera = cam_arg,
+            width = self.image_size[1],
+            height = self.image_size[0],
+            fovy = fovy_arg,
+            geom_ids = geom_ids,
+            geom_rgba = geom_rgba,
+            ambient = ambient,
+            diffuse = diffuse,
+            headlight = headlight,
+            sky_horizon = (0.14, 0.16, 0.20),
+            sky_zenith = (0.08, 0.10, 0.13)
+        )
+
+    def render_uint8(self, engine) -> Tensor:
+        rgb = self.renderer.render(engine)
+        u8 = mx.clip(rgb * 255.0 + 0.5, 0.0, 255.0).astype(mx.uint8)
+        mx.eval(u8)
+        arr = np.asarray(u8)
+        if self.num_views == 1:
+            arr = arr[:, None]
+        # (W, V, H, W_img, 3) -> (W, V, 3, H, W_img) contiguous uint8
+        return torch.from_numpy(np.ascontiguousarray(np.transpose(arr, (0, 1, 4, 2, 3))))
+
 def rollout_bimanual(
     model,
     params,
@@ -1346,13 +1469,25 @@ def rollout_bimanual(
     act_high = ACT_HIGH,
     synergy_fn = synergy_2h_to_ctrl_40,
     gen = None,
-    vel_noise_mult = 5.
+    vel_noise_mult = 5.,
+    vision_fovy = PIANO_VISION_FOVY
 ):
     init_action = to_tensor(a_init).clamp(act_low, act_high)
     ctrl0 = synergy_fn(init_action)
     data = mujoco.MjData(model)
     data.qpos[hand_dof_start : hand_dof_start + len(ctrl0)] = to_numpy(ctrl0)
     mujoco.mj_forward(model, data)
+
+    vis_cfg = getattr(step_fn, 'vision_config', None)
+    vis_eng = vis_rig = None
+    if exists(vis_cfg):
+        vis_eng = BatchedEngine(model, nworld = 1)
+        vis_rig = ShadowVisionRig(
+            model, vis_eng,
+            cameras = vis_cfg.get('cameras', DEFAULT_VISION_CAMERAS),
+            image_size = vis_cfg.get('image_size', DEFAULT_VISION_SIZE),
+            fovy = default(vis_cfg.get('fovy'), vision_fovy)
+        )
 
     latency = max(0, params.action_latency)
     finger_bias = tensor(params.finger_bias, dtype = torch.float32)
@@ -1367,7 +1502,16 @@ def rollout_bimanual(
             q_hand = q_hand + torch.randn(q_hand.shape, generator = gen) * params.obs_noise_std
             dq_hand = dq_hand + torch.randn(dq_hand.shape, generator = gen) * (params.obs_noise_std * vel_noise_mult)
 
-        action = to_tensor(step_fn(step, q_hand, dq_hand, to_tensor(data.qpos[:n_env_dofs]), prev_act)).clamp(act_low, act_high)
+        if exists(vis_rig):
+            vis_eng.set_state(
+                np.asarray(data.qpos, dtype = np.float32)[None],
+                np.asarray(data.qvel, dtype = np.float32)[None]
+            )
+            vis_obs = vis_rig.render_uint8(vis_eng)
+            action = to_tensor(step_fn(step, q_hand, dq_hand, to_tensor(data.qpos[:n_env_dofs]), prev_act, vis_obs)).clamp(act_low, act_high)
+        else:
+            action = to_tensor(step_fn(step, q_hand, dq_hand, to_tensor(data.qpos[:n_env_dofs]), prev_act)).clamp(act_low, act_high)
+
         prev_act = action
         delay_queue.append(action)
 
@@ -2555,6 +2699,15 @@ class RolloutBatch(NamedTuple):
     rew: Tensor
     done: Tensor
     v_final: Tensor
+    critic_obs: Tensor | None = None
+    vis_obs: Tensor | None = None
+    env_tokens: Tensor | None = None
+    plan_vec: Tensor | None = None
+    emb_contacts: Tensor | None = None
+    env_contacts: Tensor | None = None
+    pair_contacts: Tensor | None = None
+    init_emb: Tensor | None = None
+    init_env: Tensor | None = None
 
 class WorldModelRollout(NamedTuple):
     states: Tensor
@@ -2943,7 +3096,134 @@ class BimanualSchedule(Module):
         extra_count = 0. if differentiable else (non_target >= KEY_PRESS_THRESH).any(dim = 1).sum().item()
         return reward, left.hits + right.hits, left.actives + right.actives, extra_count
 
-# actor-critic (x-mlps-pytorch), behavioral cloning & deterministic sim evaluation
+    def build_critic_obs(self, step_idx, state, prev_act, world_params, world_strike, kin, obs = None, sim_ctx = None):
+        """Build asymmetric privileged critic observation: base obs + sim_ctx + true shifted target & tip errors."""
+        base_obs = obs if exists(obs) else self.build_obs(step_idx, state, prev_act)
+        step_c = step_idx.clamp(0, self.total_steps - 1)
+        ctx = sim_ctx if exists(sim_ctx) else pack_sim_context(world_params)
+        tips = kin(state[:, :N_HAND_DOFS])
+
+        hand_priv = []
+        for hand in range(N_HANDS):
+            cur_key = self.cur_or_next_key[hand, step_c]
+            true_xyz = batched_index_select(world_strike, cur_key, dim = 1)
+            nom_xyz = self.target_pos[hand, step_c]
+            tip_xyz = batched_index_select(tips[:, hand], self.active_finger[hand, step_c], dim = 1)
+            hand_priv.append(cat((
+                ((true_xyz - nom_xyz) * 100.).clamp(-4., 4.),
+                ((tip_xyz - true_xyz) * 20.).clamp(-4., 4.)
+            ), dim = -1))
+
+        return cat((base_obs, ctx, *hand_priv), dim = -1)
+
+    def build_env_tokens(self, step_idx, state):
+        """Deployable local egocentric piano key tokens (B, 12, 8): LH/RH [far, -2, -1, 0, +1, +2]."""
+        step_c = step_idx.clamp(0, self.total_steps - 1)
+        key_angles = state[:, 2 * N_HAND_DOFS:]
+        b = step_c.shape[0]
+        dev = state.device
+        offs = tensor(PIANO_KEY_OFFSETS, dtype = torch.long, device = dev)
+        is_black_t = IS_BLACK.to(dev).float()
+        k_grid = arange(N_KEYS, device = dev)[None, :]
+
+        hand_tokens = []
+        for hand in range(N_HANDS):
+            h_sign = -1. if hand == 0 else 1.
+            ck = self.cur_or_next_key[hand, step_c]
+            nk = self.next_key[hand, step_c]
+            act = self.is_active[hand, step_c]
+            ttn = self.time_to_next[hand, step_c]
+
+            idx = ck[:, None] + offs[None, :]
+            valid = (idx >= 0) & (idx < N_KEYS)
+            idx_c = idx.clamp(0, N_KEYS - 1)
+            ang = key_angles.gather(1, idx_c) * self.obs_key_scale
+            blk = is_black_t[idx_c]
+            is_tgt = (offs == 0).float()[None, :].expand(b, -1) * act[:, None]
+            is_nxt = (idx == nk[:, None]).float() * valid.float()
+            local_tok = stack((
+                full((b, 5), h_sign, device = dev),
+                zeros((b, 5), device = dev),
+                (offs.float() / 2.)[None, :].expand(b, -1),
+                valid.float(),
+                blk * valid.float(),
+                (ang * valid.float()).clamp(*self.obs_key_clip),
+                is_tgt,
+                is_nxt
+            ), dim = -1)
+
+            lo_k = 0 if hand == 0 else MIDDLE_C_KEY_IDX
+            hi_k = MIDDLE_C_KEY_IDX if hand == 0 else N_KEYS
+            side_mask = (k_grid >= lo_k) & (k_grid < hi_k) & ((k_grid - ck[:, None]).abs() > 2)
+            far_max = (key_angles * side_mask.float()).max(dim = -1).values * self.obs_key_scale
+            far_tok = stack((
+                full((b,), h_sign, device = dev),
+                ones(b, device = dev),
+                zeros(b, device = dev),
+                ones(b, device = dev),
+                zeros(b, device = dev),
+                far_max.clamp(*self.obs_key_clip),
+                zeros(b, device = dev),
+                ttn
+            ), dim = -1)[:, None, :]
+
+            hand_tokens.append(cat((far_tok, local_tok), dim = 1))
+
+        return cat(hand_tokens, dim = 1)
+
+    def extract_bipartite_contacts(self, step_idx, state, world_strike, kin):
+        """Privileged physical contacts: embodiment fingertips (W, 10), local keys (W, 12), pairs (W, 10, 12)."""
+        step_c = step_idx.clamp(0, self.total_steps - 1)
+        q_hand = state[:, :N_HAND_DOFS]
+        key_angles = state[:, 2 * N_HAND_DOFS:]
+        w = step_c.shape[0]
+
+        allowed = torch.zeros_like(key_angles)
+        for hand in range(N_HANDS):
+            act = self.is_active[hand, step_c]
+            ck = self.cur_or_next_key[hand, step_c]
+            gk = self.grace_key[hand, step_c]
+            has_g = (gk >= 0).float()
+            allowed = allowed + (
+                einx.multiply('b k, b -> b k', F.one_hot(ck, N_KEYS).float(), act)
+                + einx.multiply('b k, b -> b k', F.one_hot(gk.clamp(min = 0), N_KEYS).float(), has_g)
+            )
+        allowed = allowed.clamp(0., 1.) > 0.5
+        key_thresh = where(allowed, full((w, N_KEYS), KEY_PRESS_THRESH), full((w, N_KEYS), PIANO_GRAZE_THRESH))
+        key_hit = key_angles >= key_thresh
+
+        tips = rearrange(kin(q_hand), 'b h f c -> b (h f) c')
+        diff = tips[:, :, None, :] - world_strike[:, None, :, :]
+        tip_key = (diff[..., :2].norm(dim = -1) < 0.018) & (diff[..., 2].abs() < 0.022) & key_hit[:, None, :]
+        emb_c = tip_key.any(dim = -1).float()
+
+        offs = tensor(PIANO_KEY_OFFSETS, dtype = torch.long)
+        k_grid = arange(N_KEYS)[None, :]
+        env_parts = []
+        pair_parts = []
+        for hand in range(N_HANDS):
+            ck = self.cur_or_next_key[hand, step_c]
+            idx = ck[:, None] + offs[None, :]
+            valid = (idx >= 0) & (idx < N_KEYS)
+            idx_c = idx.clamp(0, N_KEYS - 1)
+
+            local_hit = valid & key_hit.gather(1, idx_c)
+            local_hit = local_hit & ~((offs != 0)[None, :] & allowed.gather(1, idx_c))
+
+            lo_k = 0 if hand == 0 else MIDDLE_C_KEY_IDX
+            hi_k = MIDDLE_C_KEY_IDX if hand == 0 else N_KEYS
+            far_mask = (k_grid >= lo_k) & (k_grid < hi_k) & ((k_grid - ck[:, None]).abs() > 2) & (~allowed)
+            far_hit = (key_hit & far_mask).any(dim = -1, keepdim = True)
+            env_parts.append(cat((far_hit, local_hit), dim = -1).float())
+
+            idx_exp = repeat(idx_c, 'b s -> b i s', i = N_FINGERS_TOTAL)
+            pair_local = tip_key.gather(2, idx_exp) & local_hit[:, None, :]
+            pair_far = (tip_key & far_mask[:, None, :]).any(dim = -1, keepdim = True)
+            pair_parts.append(cat((pair_far, pair_local), dim = -1).float())
+
+        return emb_c, cat(env_parts, dim = -1), cat(pair_parts, dim = -1)
+
+# actor-critic (x-mlps-pytorch + optional VisionSimba & asymmetric privileged critic), BC & eval
 
 class BimanualShadowActorCritic(Module):
     def __init__(
@@ -2953,41 +3233,240 @@ class BimanualShadowActorCritic(Module):
         hidden = 224,
         init_log_std = -2.1,
         log_std_bounds = (-3.5, -0.5),
-        actor_gain = 0.05
+        actor_gain = 0.05,
+        critic_obs_dim = None,
+        use_vision = False,
+        vision_cameras = DEFAULT_VISION_CAMERAS,
+        vision_image_size = DEFAULT_VISION_SIZE,
+        vision_fovy = None,
+        vision_dim = 32,
+        vision_depth = 2,
+        vision_dim_proj = 16,
+        vision_dim_out = 64,
+        vision_downsample_factor = 4,
+        vision_share_params = False,
+        vision_view_embed_mode = 'film',
+        vision_combine_views = 'concat',
+        vision_pool_weight = None,
+        vision_coord_conv = True,
+        vision_init_scale = 0.05,
+        critic_uses_vision = False,
+        contact_plan_spec: BipartiteContactSpec | None = None,
+        plan_dim_hidden = 64,
+        plan_num_bins = 4,
+        plan_bin_width = 5,
+        plan_onset_only = True,
+        plan_env_competitive = False,
+        plan_init_scale = 0.05
     ):
         super().__init__()
+        self.obs_dim = obs_dim
+        self.critic_obs_dim = default(critic_obs_dim, obs_dim)
+        self.act_dim = act_dim
+        self.dim_hidden = hidden
         self.log_std_bounds = log_std_bounds
-        self.actor_net = _ortho_mlp(obs_dim, hidden, hidden, act_dim, final_gain = actor_gain)
-        self.critic_net = _ortho_mlp(obs_dim, hidden, hidden, 1, final_gain = 1., squeeze_out = True)
+        self.use_vision = bool(use_vision)
+        self.critic_uses_vision = bool(critic_uses_vision and use_vision)
+        self.use_contact_plan = exists(contact_plan_spec)
+        self.is_asymmetric = self.critic_obs_dim != self.obs_dim or (self.use_vision and not self.critic_uses_vision)
+
+        if self.use_vision:
+            cams = tuple(vision_cameras) if isinstance(vision_cameras, (tuple, list)) else (vision_cameras,)
+            img_sz = vision_image_size if isinstance(vision_image_size, (tuple, list)) else (vision_image_size, vision_image_size)
+            self.vision_config = dict(
+                cameras = cams,
+                image_size = (int(img_sz[0]), int(img_sz[1])),
+                fovy = vision_fovy
+            )
+            self.vision_encoder = VisionSimba(
+                dim = vision_dim,
+                channels = 3,
+                dim_out = vision_dim_out,
+                depth = vision_depth,
+                expansion_factor = 2.0,
+                dim_proj = vision_dim_proj,
+                image_size = self.vision_config['image_size'],
+                downsample_factor = vision_downsample_factor,
+                coord_conv = vision_coord_conv,
+                pool_weight = vision_pool_weight,
+                num_views = len(cams),
+                share_params = vision_share_params,
+                view_embed_mode = vision_view_embed_mode,
+                combine_views = vision_combine_views
+            )
+            self.dim_vis = int(self.vision_encoder.dim_out)
+            self.vision_norm = RMSNorm(self.dim_vis, elementwise_affine = False)
+            self.vision_scale = Parameter(full((self.dim_vis,), float(vision_init_scale)))
+        else:
+            self.vision_config = None
+            self.vision_encoder = None
+            self.vision_norm = None
+            self.vision_scale = None
+            self.dim_vis = 0
+
+        if self.use_contact_plan:
+            self.planner_ctx = torch.nn.Sequential(
+                Linear(obs_dim + self.dim_vis, 128), torch.nn.SiLU(), Linear(128, 128), torch.nn.SiLU()
+            )
+            self.contact_planner = BipartiteContactHead(
+                ctx_dim = 128,
+                spec = contact_plan_spec,
+                dim = plan_dim_hidden,
+                num_bins = plan_num_bins,
+                bin_width = plan_bin_width,
+                onset_only = plan_onset_only,
+                env_competitive = plan_env_competitive,
+                dim_action = 0
+            )
+            self.plan_dim = int(self.contact_planner.plan_dim)
+            self.plan_norm = RMSNorm(self.plan_dim, elementwise_affine = False)
+            self.plan_scale = Parameter(full((self.plan_dim,), float(plan_init_scale)))
+        else:
+            self.planner_ctx = None
+            self.contact_planner = None
+            self.plan_dim = 0
+            self.plan_norm = None
+            self.plan_scale = None
+
+        actor_in_dim = obs_dim + self.dim_vis + self.plan_dim
+        critic_in_dim = self.critic_obs_dim + (self.dim_vis if self.critic_uses_vision else 0) + self.plan_dim
+        self.actor_net = _ortho_mlp(actor_in_dim, hidden, hidden, act_dim, final_gain = actor_gain)
+        self.critic_net = _ortho_mlp(critic_in_dim, hidden, hidden, 1, final_gain = 1., squeeze_out = True)
         self.log_std = Parameter(full((act_dim,), init_log_std))
 
-    def actor_mean(self, obs):
-        return torch.tanh(self.actor_net(obs))
+    @property
+    def device(self):
+        return self.log_std.device
 
-    def value(self, obs):
-        return self.critic_net(obs)
+    def encode_vision(self, vis):
+        assert self.use_vision and exists(vis), 'vision tensor required when use_vision = True'
+        if vis.ndim >= 4 and vis.shape[-1] == 3 and vis.shape[-3] != 3:
+            vis = rearrange(vis, '... h w c -> ... c h w')
+        if self.vision_encoder.num_views == 1 and vis.ndim == 5 and vis.shape[1] == 1:
+            vis = vis[:, 0]
+        imgs = vis.float() * (2. / 255.) - 1. if vis.dtype == torch.uint8 else vis.float() * 2. - 1.
+        return self.vision_norm(self.vision_encoder(imgs)) * self.vision_scale
 
-    def dist(self, obs):
-        mean = self.actor_mean(obs)
+    def compute_plan(self, obs, env_tokens, vis_feat = None, detach_vis = True):
+        if not self.use_contact_plan:
+            return None, None
+        assert exists(env_tokens), 'env_tokens required when use_contact_plan = True'
+        vf = vis_feat.detach() if (exists(vis_feat) and detach_vis) else vis_feat
+        ctx_in = cat((obs, vf), dim = -1) if exists(vf) else obs
+        out = self.contact_planner(self.planner_ctx(ctx_in), env_tokens)
+        return self.contact_planner.make_plan_vec(out), out
+
+    def _actor_input(self, obs, vis = None, vis_feat = None, env_tokens = None, plan_vec = None):
+        parts = [obs]
+        if self.use_vision:
+            feat = vis_feat if exists(vis_feat) else self.encode_vision(vis)
+            parts.append(feat)
+        else:
+            feat = None
+        if self.use_contact_plan:
+            pv = plan_vec if exists(plan_vec) else self.compute_plan(obs, env_tokens, vis_feat = feat)[0]
+            parts.append(self.plan_norm(pv.detach()) * self.plan_scale)
+        return parts[0] if len(parts) == 1 else cat(parts, dim = -1)
+
+    def _critic_input(self, critic_obs, vis = None, vis_feat = None, plan_vec = None):
+        parts = [critic_obs]
+        if self.critic_uses_vision:
+            feat = vis_feat if exists(vis_feat) else self.encode_vision(vis)
+            parts.append(feat.detach())
+        if self.use_contact_plan:
+            assert exists(plan_vec), 'plan_vec required for critic when use_contact_plan = True'
+            parts.append(self.plan_norm(plan_vec.detach()) * self.plan_scale.detach())
+        return parts[0] if len(parts) == 1 else cat(parts, dim = -1)
+
+    def actor_latent(self, obs, vis = None, vis_feat = None, env_tokens = None, plan_vec = None):
+        x = self._actor_input(obs, vis = vis, vis_feat = vis_feat, env_tokens = env_tokens, plan_vec = plan_vec)
+        for layer in self.actor_net.layers[:-1]:
+            x = layer(x)
+        return x
+
+    def critic_latent(self, critic_obs, vis = None, vis_feat = None, plan_vec = None):
+        x = self._critic_input(critic_obs, vis = vis, vis_feat = vis_feat, plan_vec = plan_vec)
+        for layer in self.critic_net.layers[:-1]:
+            x = layer(x)
+        return x
+
+    def actor_parameters(self):
+        groups = [self.actor_net.parameters()]
+        if self.use_vision:
+            groups.extend((self.vision_encoder.parameters(), (self.vision_scale,)))
+        if self.use_contact_plan:
+            groups.append((self.plan_scale,))
+        return chain(*groups)
+
+    def rl_actor_parameters(self):
+        return chain(self.actor_parameters(), (self.log_std,))
+
+    def rl_critic_parameters(self):
+        return self.critic_net.parameters()
+
+    def planner_parameters(self):
+        if not self.use_contact_plan:
+            return iter(())
+        return chain(self.planner_ctx.parameters(), self.contact_planner.parameters())
+
+    def actor_mean(self, obs, vis = None, vis_feat = None, env_tokens = None, plan_vec = None):
+        return torch.tanh(self.actor_net(self._actor_input(
+            obs, vis = vis, vis_feat = vis_feat, env_tokens = env_tokens, plan_vec = plan_vec
+        )))
+
+    def value(self, critic_obs, vis = None, vis_feat = None, plan_vec = None):
+        return self.critic_net(self._critic_input(critic_obs, vis = vis, vis_feat = vis_feat, plan_vec = plan_vec))
+
+    def dist(self, obs, vis = None, vis_feat = None, env_tokens = None, plan_vec = None):
+        mean = self.actor_mean(obs, vis = vis, vis_feat = vis_feat, env_tokens = env_tokens, plan_vec = plan_vec)
         return Normal(mean, self.log_std.clamp(*self.log_std_bounds).exp().expand_as(mean))
 
-    def act(self, obs):
-        dist = self.dist(obs)
+    def act(self, obs, critic_obs = None, vis = None, env_tokens = None, return_plan = False):
+        vis_feat = self.encode_vision(vis) if self.use_vision else None
+        plan_vec, _ = self.compute_plan(obs, env_tokens, vis_feat = vis_feat) if self.use_contact_plan else (None, None)
+        dist = self.dist(obs, vis_feat = vis_feat, plan_vec = plan_vec)
         action = dist.sample()
-        return action, dist.log_prob(action).sum(dim = -1), self.value(obs)
+        c_obs = critic_obs if exists(critic_obs) else obs
+        val = self.value(c_obs, vis_feat = vis_feat, plan_vec = plan_vec)
+        if return_plan:
+            return action, dist.log_prob(action).sum(dim = -1), val, plan_vec
+        return action, dist.log_prob(action).sum(dim = -1), val
 
-    def evaluate(self, obs, action):
-        dist = self.dist(obs)
-        return dist.log_prob(action).sum(dim = -1), self.value(obs), dist.entropy().sum(dim = -1)
+    def evaluate(self, obs, action, critic_obs = None, vis = None, env_tokens = None, plan_vec = None, return_latents = False):
+        c_obs = critic_obs if exists(critic_obs) else obs
+        vis_feat = self.encode_vision(vis) if self.use_vision else None
+        if self.use_contact_plan and not exists(plan_vec):
+            plan_vec, _ = self.compute_plan(obs, env_tokens, vis_feat = vis_feat)
+        if not return_latents:
+            dist = self.dist(obs, vis_feat = vis_feat, plan_vec = plan_vec)
+            return (
+                dist.log_prob(action).sum(dim = -1),
+                self.value(c_obs, vis_feat = vis_feat, plan_vec = plan_vec),
+                dist.entropy().sum(dim = -1)
+            )
+
+        actor_h = self.actor_latent(obs, vis_feat = vis_feat, plan_vec = plan_vec)
+        mean = torch.tanh(self.actor_net.layers[-1](actor_h))
+        dist = Normal(mean, self.log_std.clamp(*self.log_std_bounds).exp().expand_as(mean))
+        critic_h = self.critic_latent(c_obs, vis_feat = vis_feat, plan_vec = plan_vec)
+        val = rearrange(self.critic_net.layers[-1](critic_h), '... 1 -> ...')
+        return dist.log_prob(action).sum(dim = -1), val, dist.entropy().sum(dim = -1), actor_h, critic_h
 
     def make_deploy_fn(self, sched):
-        def step_fn(step, q_hand, dq_hand, key_angles, prev_act):
+        dev = self.device
+
+        def step_fn(step, q_hand, dq_hand, key_angles, prev_act, vis = None):
             state = rearrange(cat((to_tensor(q_hand), to_tensor(dq_hand), to_tensor(key_angles))), 'd -> 1 d')
             prev = rearrange(to_tensor(prev_act), 'a -> 1 a')
             step_idx = tensor([step], dtype = torch.long)
+            obs = sched.build_obs(step_idx, state, prev).to(dev)
+            env_tok = sched.build_env_tokens(step_idx, state).to(dev) if self.use_contact_plan else None
+            vis_t = vis.to(dev) if exists(vis) else None
             with temp_eval(self), torch.no_grad():
-                return sched.decode_action(step_idx, self.actor_mean(sched.build_obs(step_idx, state, prev)))[0]
+                act_norm = self.actor_mean(obs, vis = vis_t, env_tokens = env_tok).cpu()
+                return sched.decode_action(step_idx, act_norm)[0]
 
+        step_fn.vision_config = self.vision_config
         return step_fn
 
 def train_bimanual_bc(
@@ -3001,7 +3480,10 @@ def train_bimanual_bc(
     act_high = ACT_HIGH,
     synergy_fn = synergy_2h_to_ctrl_40,
     act_to_norm_fn = act_to_norm,
+    vision_fovy = PIANO_VISION_FOVY,
+    extract_bipartite_fn = None,
     epochs = 60,
+    planner_epochs = 8,
     lr = 3e-3,
     num_worlds = 16,
     batch_size = 512,
@@ -3011,7 +3493,16 @@ def train_bimanual_bc(
 ):
     torch.manual_seed(seed)
     gen = make_generator(seed)
+    dev = policy.device
     engine = BatchedEngine(model, nworld = num_worlds)
+    vis_rig = None
+    if policy.use_vision:
+        vc = policy.vision_config
+        vis_rig = ShadowVisionRig(
+            model, engine,
+            cameras = vc['cameras'], image_size = vc['image_size'],
+            fovy = default(vc['fovy'], vision_fovy)
+        )
 
     ctrl0 = synergy_fn(sched.a_retarget_t[0])
     n_ctrl = len(ctrl0)
@@ -3020,17 +3511,27 @@ def train_bimanual_bc(
     q0[:, hand_dof_start : hand_dof_start + n_ctrl] = ctrl0 + q_noise
     engine.set_state(to_numpy(q0), to_numpy(zeros((num_worlds, model.nv))))
 
-    obs_list = []
-    act_list = []
+    need_plan = policy.use_contact_plan
+    obs_list, act_list, vis_list, env_list = [], [], [], []
+    emb_c_list, env_c_list, pair_c_list = [], [], []
     prev_act = repeat(sched.a_retarget_t[0], 'a -> w a', w = num_worlds).clone()
 
     with torch.no_grad():
+        init_emb = init_env = None
+        if need_plan and exists(extract_bipartite_fn):
+            qpos_t, qvel_t = (to_tensor(a) for a in engine.get_state())
+            st0 = cat((qpos_t[:, hand_dof_start:], qvel_t[:, hand_dof_start:], qpos_t[:, :n_env_dofs]), dim = -1)
+            init_emb, init_env, _ = extract_bipartite_fn(zeros((num_worlds,), dtype = torch.long), st0)
+
         for step in range(sched.total_steps):
-            qpos_np, qvel_np = engine.get_state()
-            qpos_t, qvel_t = to_tensor(qpos_np), to_tensor(qvel_np)
+            qpos_t, qvel_t = (to_tensor(a) for a in engine.get_state())
             state = cat((qpos_t[:, hand_dof_start:], qvel_t[:, hand_dof_start:], qpos_t[:, :n_env_dofs]), dim = -1)
             step_idx = full((num_worlds,), step, dtype = torch.long)
             obs_list.append(sched.build_obs(step_idx, state, prev_act))
+            if need_plan:
+                env_list.append(sched.build_env_tokens(step_idx, state))
+            if exists(vis_rig):
+                vis_list.append(vis_rig.render_uint8(engine))
 
             target_act = sched.a_retarget_t[step]
             target_norm = zeros(N_ACT) if sched.use_human_prior else act_to_norm_fn(target_act)
@@ -3038,11 +3539,43 @@ def train_bimanual_bc(
 
             noisy_act = (target_act + torch.randn((num_worlds, N_ACT), generator = gen) * act_noise).clamp(act_low, act_high)
             engine.step(ctrl = mx.array(to_numpy(synergy_fn(noisy_act))), substeps = SUBSTEPS)
+            if need_plan and exists(extract_bipartite_fn):
+                nq_t, nv_t = (to_tensor(a) for a in engine.get_state())
+                nst = cat((nq_t[:, hand_dof_start:], nv_t[:, hand_dof_start:], nq_t[:, :n_env_dofs]), dim = -1)
+                ec, vc, pc = extract_bipartite_fn(step_idx, nst)
+                emb_c_list.append(ec)
+                env_c_list.append(vc)
+                pair_c_list.append(pc)
             prev_act = noisy_act
 
-    obs_all = cat(obs_list, dim = 0)
-    targets_all = cat(act_list, dim = 0)
-    actor_params = list(policy.actor_net.parameters())
+    obs_wt = stack(obs_list, dim = 1)
+    obs_all = rearrange(obs_wt, 'w t d -> (w t) d')
+    targets_all = rearrange(stack(act_list, dim = 1), 'w t a -> (w t) a')
+    vis_all = rearrange(stack(vis_list, dim = 1), 'w t v c y x -> (w t) v c y x') if vis_list else None
+    env_all = rearrange(stack(env_list, dim = 1), 'w t j d -> (w t) j d') if env_list else None
+
+    if need_plan and emb_c_list and planner_epochs > 0:
+        dones = zeros((num_worlds, sched.total_steps))
+        dones[:, -1] = 1.
+        bip_tgts = build_bipartite_contact_targets(
+            policy.contact_planner,
+            stack(emb_c_list, dim = 1), stack(env_c_list, dim = 1), stack(pair_c_list, dim = 1),
+            dones, init_emb = init_emb, init_env = init_env
+        )
+        p_params = list(policy.planner_parameters())
+        p_opt = torch.optim.AdamW(p_params, lr = 1.5e-3, weight_decay = 1e-4)
+        policy.train()
+        for _ in range(planner_epochs):
+            for idx in iter_minibatches(size(obs_all, '[n] d'), max(batch_size, 1024)):
+                mb_obs = obs_all[idx].to(dev)
+                mb_env = env_all[idx].to(dev)
+                mb_vf = policy.encode_vision(vis_all[idx].to(dev)).detach() if exists(vis_all) else None
+                _, out = policy.compute_plan(mb_obs, mb_env, vis_feat = mb_vf, detach_vis = True)
+                mb_t = {k: v[idx].to(dev) for k, v in bip_tgts.items()}
+                p_loss, _ = policy.contact_planner.compute_loss(out, mb_t)
+                step_optimizer(p_opt, p_loss, p_params, max_norm = 1.0)
+
+    actor_params = list(policy.actor_parameters())
     optimizer = torch.optim.Adam(actor_params, lr = lr)
     policy.train()
     final_loss = 0.
@@ -3050,7 +3583,11 @@ def train_bimanual_bc(
     for _ in range(epochs):
         losses = []
         for idx in iter_minibatches(size(obs_all, '[n] d'), batch_size):
-            loss = F.mse_loss(policy.actor_mean(obs_all[idx]), targets_all[idx])
+            mb_obs = obs_all[idx].to(dev)
+            mb_tgt = targets_all[idx].to(dev)
+            mb_vis = vis_all[idx].to(dev) if exists(vis_all) else None
+            mb_env = env_all[idx].to(dev) if exists(env_all) else None
+            loss = F.mse_loss(policy.actor_mean(mb_obs, vis = mb_vis, env_tokens = mb_env), mb_tgt)
             step_optimizer(optimizer, loss, actor_params)
             losses.append(loss.item())
         final_loss = sum(losses) / max(1, len(losses))
@@ -3062,6 +3599,7 @@ def train_bc(
     sched,
     recon_key_pos,
     epochs = 60,
+    planner_epochs = 8,
     lr = 3e-3,
     num_worlds = 16,
     batch_size = 512,
@@ -3070,9 +3608,16 @@ def train_bc(
     seed = 0
 ):
     model = build_shadow_model(key_positions_override = recon_key_pos)
+    extract_fn = None
+    if policy.use_contact_plan:
+        kin = ShadowKinematics(model)
+        nom_strike = repeat(sched.recon_strike_pos, 'k c -> w k c', w = num_worlds)
+        extract_fn = lambda s_idx, st: sched.extract_bipartite_contacts(s_idx, st, nom_strike, kin)
     return train_bimanual_bc(
         policy, sched, model,
-        epochs = epochs, lr = lr, num_worlds = num_worlds, batch_size = batch_size,
+        extract_bipartite_fn = extract_fn,
+        epochs = epochs, planner_epochs = planner_epochs, lr = lr,
+        num_worlds = num_worlds, batch_size = batch_size,
         init_q_noise = init_q_noise, act_noise = act_noise, seed = seed
     )
 
@@ -3280,7 +3825,12 @@ class SuperMimicCoTrainer:
             prev_act = act_cmd
             step_cur = (step_cur + 1).clamp(max = sched.total_steps - 1)
 
-        returns = returns + discount * policy.value(sched.build_obs(step_cur, state, prev_act))
+        term_obs = sched.build_obs(step_cur, state, prev_act)
+        term_cobs = (
+            sched.build_critic_obs(step_cur, state, prev_act, None, world_strike, kin, obs = term_obs, sim_ctx = sim_ctx)
+            if policy.critic_obs_dim == PIANO_CRITIC_OBS_DIM else term_obs
+        )
+        returns = returns + discount * policy.value(term_cobs)
         actions_probe = stack(action_seq, dim = 1)
         with torch.no_grad():
             ref_mean = torch.tanh(self._ref_actor(init_obs))
@@ -3368,11 +3918,12 @@ class SuperMimicCoTrainer:
             bptt_active = True
         )
 
-# parallel Metal GPU PPO trainer
+# parallel Metal GPU PPO trainer (with split actor/critic clipping & bipartite contact anticipation)
 
 def ppo_step_update(
     policy,
-    optimizer,
+    actor_opt,
+    critic_opt,
     batch,
     *,
     gamma = 0.985,
@@ -3382,8 +3933,14 @@ def ppo_step_update(
     eps_clip = 0.2,
     value_loss_coef = 0.5,
     ent_coef = 0.00015,
-    max_grad_norm = 0.6
+    max_grad_norm = 0.6,
+    contact_head: BipartiteContactHead | None = None,
+    contact_head_opt = None,
+    contact_aux_weight = 0.20,
+    contact_warmup = False,
+    planner_opt = None
 ):
+    dev = policy.device
     values = cat((batch.val, rearrange(batch.v_final, 'b -> b 1')), dim = 1)
     gae = calc_gae(
         batch.rew, values,
@@ -3391,24 +3948,115 @@ def ppo_step_update(
     )
 
     obs_flat = rearrange(batch.obs, 'b h d -> (b h) d')
+    c_obs_flat = rearrange(batch.critic_obs, 'b h d -> (b h) d') if exists(batch.critic_obs) else obs_flat
+    vis_flat = rearrange(batch.vis_obs, 'b h v c y x -> (b h) v c y x') if exists(batch.vis_obs) else None
+    env_flat = rearrange(batch.env_tokens, 'b h j d -> (b h) j d') if exists(batch.env_tokens) else None
+    plan_flat = rearrange(batch.plan_vec, 'b h d -> (b h) d') if exists(batch.plan_vec) else None
     act_flat = rearrange(batch.act, 'b h a -> (b h) a')
     logp_flat = rearrange(batch.logp, 'b h -> (b h)')
     val_flat = rearrange(batch.val, 'b h -> (b h)')
     ret_flat = rearrange(gae.returns, 'b h -> (b h)')
     adv_flat = rearrange(gae.advantages, 'b h -> (b h)')
-    params = list(policy.parameters())
+
+    actor_params = list(policy.rl_actor_parameters())
+    critic_params = list(policy.rl_critic_parameters())
+
+    has_bipartite = exists(batch.emb_contacts) and exists(batch.env_contacts) and exists(batch.pair_contacts)
+    use_joint = exists(contact_head) and has_bipartite
+    use_planner = policy.use_contact_plan and exists(planner_opt) and has_bipartite
+
+    joint_tgts = None
+    planner_tgts = None
+    if use_joint:
+        joint_tgts = build_bipartite_contact_targets(
+            contact_head, batch.emb_contacts, batch.env_contacts, batch.pair_contacts, batch.done,
+            init_emb = batch.init_emb, init_env = batch.init_env
+        )
+    if use_planner:
+        same_cfg = (
+            use_joint
+            and contact_head.num_bins == policy.contact_planner.num_bins
+            and contact_head.bin_width == policy.contact_planner.bin_width
+            and contact_head.onset_only == policy.contact_planner.onset_only
+        )
+        planner_tgts = joint_tgts if same_cfg else build_bipartite_contact_targets(
+            policy.contact_planner, batch.emb_contacts, batch.env_contacts, batch.pair_contacts, batch.done,
+            init_emb = batch.init_emb, init_env = batch.init_env
+        )
 
     policy.train()
+    if use_joint:
+        contact_head.train()
+    stats_list = []
+
     for _ in range(ppo_epochs):
         for idx in iter_minibatches(size(obs_flat, '[n] d'), minibatch):
-            logp_new, val_new, entropy = policy.evaluate(obs_flat[idx], act_flat[idx])
+            mb_obs = obs_flat[idx].to(dev)
+            mb_cobs = c_obs_flat[idx].to(dev)
+            mb_vis = vis_flat[idx].to(dev) if exists(vis_flat) else None
+            mb_env = env_flat[idx].to(dev) if exists(env_flat) else None
+            mb_plan = plan_flat[idx].to(dev) if exists(plan_flat) else None
+            mb_act = act_flat[idx].to(dev)
+            mb_lp = logp_flat[idx].to(dev)
+            mb_val = val_flat[idx].to(dev)
+            mb_ret = ret_flat[idx].to(dev)
+            mb_adv = adv_flat[idx].to(dev)
+
+            if use_joint:
+                logp_new, val_new, entropy, actor_h, _ = policy.evaluate(
+                    mb_obs, mb_act, critic_obs = mb_cobs, vis = mb_vis,
+                    env_tokens = mb_env, plan_vec = mb_plan, return_latents = True
+                )
+            else:
+                logp_new, val_new, entropy = policy.evaluate(
+                    mb_obs, mb_act, critic_obs = mb_cobs, vis = mb_vis,
+                    env_tokens = mb_env, plan_vec = mb_plan
+                )
+
             actor_loss = ppo_actor_loss(
-                logp_new, logp_flat[idx], adv_flat[idx],
-                eps_clip = eps_clip, normalize_advantages = True
+                logp_new, mb_lp, mb_adv, eps_clip = eps_clip, normalize_advantages = True
             ).mean()
-            value_loss = clipped_value_loss_fn(val_new, val_flat[idx], ret_flat[idx], clip = eps_clip)
-            loss = actor_loss + value_loss_coef * value_loss - ent_coef * entropy.mean()
-            step_optimizer(optimizer, loss, params, max_norm = max_grad_norm)
+            actor_total = actor_loss - ent_coef * entropy.mean()
+            critic_total = value_loss_coef * clipped_value_loss_fn(val_new, mb_val, mb_ret, clip = eps_clip)
+
+            if use_joint:
+                mb_t = {k: v[idx].to(dev) for k, v in joint_tgts.items()}
+                ah_in = actor_h.detach() if contact_warmup else actor_h
+                j_out = contact_head(ah_in, mb_env, action = mb_act)
+                j_loss, st = contact_head.compute_loss(j_out, mb_t)
+                actor_total = actor_total + contact_aux_weight * j_loss
+                stats_list.append(st)
+
+            actor_opt.zero_grad(set_to_none = True)
+            critic_opt.zero_grad(set_to_none = True)
+            if use_joint and exists(contact_head_opt):
+                contact_head_opt.zero_grad(set_to_none = True)
+
+            (actor_total + critic_total).backward()
+            clip_grad_norm_(actor_params, max_grad_norm)
+            clip_grad_norm_(critic_params, max_grad_norm)
+            if use_joint and exists(contact_head_opt):
+                clip_grad_norm_(contact_head.parameters(), 1.0)
+                contact_head_opt.step()
+            actor_opt.step()
+            critic_opt.step()
+
+    if use_planner:
+        p_params = list(policy.planner_parameters())
+        p_stats = []
+        for idx in iter_minibatches(size(obs_flat, '[n] d'), minibatch):
+            mb_obs = obs_flat[idx].to(dev)
+            mb_env = env_flat[idx].to(dev)
+            mb_vf = policy.encode_vision(vis_flat[idx].to(dev)).detach() if exists(vis_flat) else None
+            _, p_out = policy.compute_plan(mb_obs, mb_env, vis_feat = mb_vf, detach_vis = True)
+            mb_t = {k: v[idx].to(dev) for k, v in planner_tgts.items()}
+            p_loss, st = policy.contact_planner.compute_loss(p_out, mb_t)
+            step_optimizer(planner_opt, p_loss, p_params, max_norm = 1.0)
+            p_stats.append(st)
+        if not stats_list:
+            stats_list = p_stats
+
+    return mean_bipartite_stats(stats_list)
 
 class PPOTrainer:
     nworld = 256
@@ -3435,6 +4083,15 @@ class PPOTrainer:
     log_every = 15
     verbose = True
     log_prefix = 'ShadowRL'
+    # bipartite embodiment x environment contact anticipation (He et al., 2026 + survival-rl)
+    use_contact_aux = False
+    contact_aux_weight = 0.20
+    contact_num_bins = 4
+    contact_bin_width = 5
+    contact_onset_only = True
+    contact_env_competitive = True
+    contact_aux_lr = 1e-3
+    contact_warmup_iters = 2
 
     def __init__(
         self,
@@ -3446,6 +4103,7 @@ class PPOTrainer:
         edits = None,
         init_log_std = None,
         supermimic_cotrainer = None,
+        contact_head = None,
         seed = 0,
         **overrides
     ):
@@ -3457,8 +4115,29 @@ class PPOTrainer:
         self.sim_center = sim_center
         self.dr = dr
         self.cotrainer = supermimic_cotrainer
+        if exists(supermimic_cotrainer):
+            assert not policy.use_vision and not policy.use_contact_plan, (
+                'SuperMimicCoTrainer currently supports proprioceptive policies without vision or contact_plan'
+            )
         self.gen = make_generator(seed)
         self.scratch_pose_2h = repeat(tensor(self.scratch_pose_1h), 'a -> (h a)', h = N_HANDS)
+
+        if exists(contact_head):
+            self.contact_head = contact_head
+        elif self.use_contact_aux:
+            with torch.random.fork_rng(devices = []):
+                torch.manual_seed(int(seed) + 7919)
+                self.contact_head = BipartiteContactHead(
+                    ctx_dim = policy.dim_hidden,
+                    spec = PIANO_CONTACT_SPEC,
+                    num_bins = self.contact_num_bins,
+                    bin_width = self.contact_bin_width,
+                    onset_only = self.contact_onset_only,
+                    env_competitive = self.contact_env_competitive,
+                    dim_action = policy.act_dim
+                ).to(policy.device)
+        else:
+            self.contact_head = None
 
         if exists(init_log_std):
             with torch.no_grad():
@@ -3467,10 +4146,32 @@ class PPOTrainer:
         self.model = build_shadow_model(key_positions_override = recon_key_pos)
         self.kin = ShadowKinematics(self.model)
         self.engine = BatchedEngine(self.model, nworld = self.nworld)
+        self.asymmetric_critic = policy.critic_obs_dim == PIANO_CRITIC_OBS_DIM
+        assert policy.critic_obs_dim in (policy.obs_dim, PIANO_CRITIC_OBS_DIM), (
+            f'unsupported critic_obs_dim={policy.critic_obs_dim} (expected {policy.obs_dim} or {PIANO_CRITIC_OBS_DIM})'
+        )
+        self.vis_rig = None
+        if policy.use_vision:
+            vc = policy.vision_config
+            self.vis_rig = ShadowVisionRig(
+                self.model, self.engine,
+                cameras = vc['cameras'], image_size = vc['image_size'],
+                fovy = default(vc['fovy'], PIANO_VISION_FOVY)
+            )
 
         edit_cfg = default(edits, SimEditConfig(sched.n_events))
         self.edit_tensors = edit_cfg.as_tensors('cpu')
-        self.optimizer = torch.optim.Adam(policy.parameters(), lr = self.lr, eps = self.adam_eps)
+        self.actor_opt = torch.optim.Adam(list(policy.rl_actor_parameters()), lr = self.lr, eps = self.adam_eps)
+        self.critic_opt = torch.optim.Adam(list(policy.rl_critic_parameters()), lr = self.lr, eps = self.adam_eps)
+        self.contact_head_opt = (
+            torch.optim.AdamW(self.contact_head.parameters(), lr = self.contact_aux_lr, weight_decay = 1e-4)
+            if exists(self.contact_head) else None
+        )
+        self.planner_opt = (
+            torch.optim.AdamW(list(policy.planner_parameters()), lr = self.contact_aux_lr, weight_decay = 1e-4)
+            if policy.use_contact_plan else None
+        )
+        self._contact_steps = 0
         weights = edit_cfg.event_sample_weight.double().clamp(min = self.min_event_weight)
         self.event_probs = weights / weights.sum()
 
@@ -3478,9 +4179,11 @@ class PPOTrainer:
         w = self.nworld
         horizon = self.horizon
         total_steps = self.sched.total_steps
+        dev = self.policy.device
         world_strike = _transform_strike_pos(self.sched.recon_strike_pos, world_params)
         finger_bias = world_params['finger_bias']
         latency = world_params['latency']
+        sim_ctx = pack_sim_context(world_params) if (exists(self.cotrainer) or self.asymmetric_critic) else None
 
         chosen = torch.multinomial(self.event_probs, w, replacement = True, generator = self.gen)
         step_cur = self.sched.event_start_steps[chosen].clamp(max = max(0, total_steps - horizon - 1))
@@ -3500,15 +4203,20 @@ class PPOTrainer:
 
         delay_buf = ActionDelayBuffer(a0, latency)
         prev_act = a0.clone()
-        steps_buf = []
-        wm_buf = []
-        hit_steps = 0.
-        active_steps = 0.
-        extra_steps = 0.
+        steps_buf, wm_buf = [], []
+        critic_obs_buf, vis_buf, env_buf, plan_buf = [], [], [], []
+        emb_c_buf, env_c_buf, pair_c_buf = [], [], []
+        hit_steps = active_steps = extra_steps = 0.
         record_wm = exists(self.cotrainer)
+        record_bipartite = exists(self.contact_head) or self.policy.use_contact_plan
+        record_vis = exists(self.vis_rig)
+        init_emb = init_env = None
 
         with temp_eval(self.policy), torch.no_grad():
             state = _pack_state(*(to_tensor(arr) for arr in self.engine.get_state()))
+            if record_bipartite:
+                init_emb, init_env, _ = self.sched.extract_bipartite_contacts(step_cur, state, world_strike, self.kin)
+
             for step_i in range(horizon):
                 obs_state = state
                 if self.dr.obs_noise_std > 0.:
@@ -3520,7 +4228,21 @@ class PPOTrainer:
                     obs_state[:, N_HAND_DOFS : 2 * N_HAND_DOFS] += dq_noise
 
                 obs = self.sched.build_obs(step_cur, obs_state, prev_act)
-                act_norm, logp, val = self.policy.act(obs)
+                c_obs = (
+                    self.sched.build_critic_obs(step_cur, state, prev_act, world_params, world_strike, self.kin, obs = obs, sim_ctx = sim_ctx)
+                    if self.asymmetric_critic else None
+                )
+                vis_obs = self.vis_rig.render_uint8(self.engine) if record_vis else None
+                env_tok = self.sched.build_env_tokens(step_cur, obs_state) if record_bipartite else None
+
+                act_norm, logp, val, pv = self.policy.act(
+                    obs.to(dev),
+                    critic_obs = c_obs.to(dev) if exists(c_obs) else None,
+                    vis = vis_obs.to(dev) if exists(vis_obs) else None,
+                    env_tokens = env_tok.to(dev) if exists(env_tok) else None,
+                    return_plan = True
+                )
+                act_norm, logp, val = act_norm.cpu(), logp.cpu(), val.cpu()
                 act_cmd = self.sched.decode_action(step_cur, act_norm)
 
                 delayed_act = delay_buf.push(act_cmd)
@@ -3530,6 +4252,16 @@ class PPOTrainer:
 
                 if record_wm:
                     wm_buf.append((state, next_state, delayed_act, prev_act, step_cur))
+                if record_bipartite:
+                    ec, vc, pc = self.sched.extract_bipartite_contacts(step_cur, next_state, world_strike, self.kin)
+                    emb_c_buf.append(ec); env_c_buf.append(vc); pair_c_buf.append(pc)
+                    env_buf.append(env_tok)
+                if self.policy.use_contact_plan:
+                    plan_buf.append(pv.cpu())
+                if self.asymmetric_critic:
+                    critic_obs_buf.append(c_obs)
+                if record_vis:
+                    vis_buf.append(vis_obs)
 
                 rew, hits, actives, extras = self.sched.compute_reward(
                     step_cur, next_state, world_strike, self.kin, act_cmd, prev_act,
@@ -3544,25 +4276,56 @@ class PPOTrainer:
                 prev_act = act_cmd
                 step_cur = (step_cur + 1).clamp(max = total_steps - 1)
 
-            v_final = self.policy.value(self.sched.build_obs(step_cur, state, prev_act))
+            final_obs = self.sched.build_obs(step_cur, state, prev_act)
+            final_cobs = (
+                self.sched.build_critic_obs(step_cur, state, prev_act, world_params, world_strike, self.kin, obs = final_obs, sim_ctx = sim_ctx)
+                if self.asymmetric_critic else final_obs
+            )
+            need_fvis = record_vis and (self.policy.critic_uses_vision or self.policy.use_contact_plan)
+            final_vis = self.vis_rig.render_uint8(self.engine) if need_fvis else None
+            final_vf = self.policy.encode_vision(final_vis.to(dev)) if exists(final_vis) else None
+            final_pv = None
+            if self.policy.use_contact_plan:
+                final_env = self.sched.build_env_tokens(step_cur, state).to(dev)
+                final_pv, _ = self.policy.compute_plan(final_obs.to(dev), final_env, vis_feat = final_vf)
+            v_final = self.policy.value(final_cobs.to(dev), vis_feat = final_vf, plan_vec = final_pv).cpu()
 
-        batch = RolloutBatch(*(stack(col, dim = 1) for col in zip(*steps_buf)), v_final = v_final)
+        batch = RolloutBatch(
+            *(stack(col, dim = 1) for col in zip(*steps_buf)),
+            v_final = v_final,
+            critic_obs = stack(critic_obs_buf, dim = 1) if self.asymmetric_critic else None,
+            vis_obs = stack(vis_buf, dim = 1) if record_vis else None,
+            env_tokens = stack(env_buf, dim = 1) if record_bipartite else None,
+            plan_vec = stack(plan_buf, dim = 1) if self.policy.use_contact_plan else None,
+            emb_contacts = stack(emb_c_buf, dim = 1) if record_bipartite else None,
+            env_contacts = stack(env_c_buf, dim = 1) if record_bipartite else None,
+            pair_contacts = stack(pair_c_buf, dim = 1) if record_bipartite else None,
+            init_emb = init_emb,
+            init_env = init_env
+        )
         wm_rollout = None
         if record_wm:
             wm_rollout = WorldModelRollout(
                 *(stack(col, dim = 1) for col in zip(*wm_buf)),
-                sim_ctx = pack_sim_context(world_params), world_strike = world_strike, latency = latency
+                sim_ctx = sim_ctx, world_strike = world_strike, latency = latency
             )
         return batch, wm_rollout, hit_steps / max(1., active_steps), extra_steps / (w * horizon)
 
     def ppo_update(self, batch):
-        ppo_step_update(
-            self.policy, self.optimizer, batch,
+        warmup = self._contact_steps < self.contact_warmup_iters
+        stats = ppo_step_update(
+            self.policy, self.actor_opt, self.critic_opt, batch,
             gamma = self.gamma, gae_lam = self.gae_lam,
             ppo_epochs = self.ppo_epochs, minibatch = self.minibatch,
             eps_clip = self.eps_clip, value_loss_coef = self.value_loss_coef,
-            ent_coef = self.ent_coef, max_grad_norm = self.max_grad_norm
+            ent_coef = self.ent_coef, max_grad_norm = self.max_grad_norm,
+            contact_head = self.contact_head, contact_head_opt = self.contact_head_opt,
+            contact_aux_weight = self.contact_aux_weight, contact_warmup = warmup,
+            planner_opt = self.planner_opt
         )
+        if exists(self.contact_head):
+            self._contact_steps += 1
+        return stats
 
     def train(self, iters = 65):
         use_supermimic = exists(self.cotrainer)
@@ -3579,8 +4342,9 @@ class PPOTrainer:
 
         for it in range(iters):
             lr_now = cosine_anneal(self.lr, self.min_lr_frac * self.lr, it / max(1, iters - 1))
-            for group in self.optimizer.param_groups:
-                group['lr'] = lr_now
+            for opt in (self.actor_opt, self.critic_opt):
+                for group in opt.param_groups:
+                    group['lr'] = lr_now
 
             world_params = sample_world_params(self.sim_center, self.dr, self.nworld, gen = self.gen)
             apply_world_params_to_engine(self.engine, self.model, world_params, n_keys = N_KEYS)
@@ -3589,7 +4353,7 @@ class PPOTrainer:
             actor_before = None
             if use_supermimic:
                 actor_before = [detach_tensor(p, clone = True) for p in self.policy.actor_net.parameters()]
-            self.ppo_update(batch)
+            c_stats = self.ppo_update(batch)
 
             sm_stats = None
             if use_supermimic:
@@ -3611,6 +4375,13 @@ class PPOTrainer:
                 extra_rate = extra_rate,
                 std = self.policy.log_std.exp().mean().item()
             )
+            if exists(c_stats):
+                row |= dict(
+                    contact_loss = round(c_stats.loss, 5),
+                    contact_emb_acc = round(c_stats.emb_acc, 4),
+                    contact_env_acc = round(c_stats.env_acc, 4),
+                    contact_where_acc = round(c_stats.where_acc, 4)
+                )
             if exists(sm_stats):
                 row |= dict(
                     wm_loss = sm_stats.wm_loss,
@@ -3622,6 +4393,10 @@ class PPOTrainer:
             history.append(row)
 
             if self.verbose and (divisible_by(it + 1, self.log_every) or it == 0 or it == iters - 1):
+                c_tag = (
+                    f' | c_l={c_stats.loss:.3f} emb={c_stats.emb_acc * 100:.0f}% whr={c_stats.where_acc * 100:.0f}%'
+                    if exists(c_stats) else ''
+                )
                 sm_tag = ''
                 if exists(sm_stats):
                     proj_pct = sm_stats.bptt_proj_frac * 100.
@@ -3630,7 +4405,7 @@ class PPOTrainer:
                 print(
                     f"  [{self.log_prefix}] iter {it + 1:3d}/{iters} ({elapsed:5.1f}s) | "
                     f"rew={mean_rew:+6.2f} | press={hit_rate * 100:5.1f}% | "
-                    f"extra={extra_rate * 100:4.2f}% | std={row['std']:.3f}{sm_tag}",
+                    f"extra={extra_rate * 100:4.2f}% | std={row['std']:.3f}{c_tag}{sm_tag}",
                     flush = True
                 )
 
