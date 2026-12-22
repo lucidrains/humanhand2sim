@@ -3,6 +3,7 @@ assets/shadow_hand/
 data/
 outputs/
 outputs_violin/
+outputs_clarinet/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

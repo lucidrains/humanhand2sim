@@ -1,6 +1,6 @@
 <mujoco model="{{ model_name }}">
   <compiler angle="radian" meshdir="{{ mesh_dir }}" autolimits="true"/>
-  <option integrator="Euler" timestep="{{ '%.4f'|format(sim_dt) }}" solver="Newton" cone="pyramidal" iterations="20" ls_iterations="10"/>
+  <option integrator="Euler" timestep="{{ '%.4f'|format(sim_dt) }}" solver="Newton" cone="pyramidal" iterations="{{ solver_iterations | default(20) }}" ls_iterations="10"/>
   <visual>
     <headlight diffuse="0.68 0.67 0.65" ambient="0.32 0.32 0.34" specular="0.40 0.40 0.40"/>
     <quality shadowsize="2048"/>

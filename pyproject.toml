@@ -1,6 +1,6 @@
 [project]
 name = "humanhand2sim"
-version = "0.0.2"
+version = "0.0.3"
 description = "Implementation of HumanHand2Sim"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -29,9 +29,10 @@ dependencies = [
     "einx>=0.3.0",
     "jinja2>=3.1",
     "mediapipe",
-    "mlx",
+    "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mujoco>=3.12,<4",
-    "mujoco-warp-lucidrains-fork[mlx]",
+    "mujoco-warp-lucidrains-fork[mlx]; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mujoco-warp-lucidrains-fork; sys_platform != 'darwin' or platform_machine != 'arm64'",
     "numpy",
     "opencv-python-headless",
     "pydantic-ai-slim[openai,huggingface]",

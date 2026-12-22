@@ -76,12 +76,146 @@ from humanhand2sim.contact import (
 import cv2
 import mujoco
 import numpy as np
-import mlx.core as mx
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
-from mujoco_warp.mps.render import SUPPORTED_GEOM_TYPES
-from mujoco_warp.mps.robot import BatchedEngine
+
+try:
+    import mlx.core as mx
+    from mujoco_warp.mps.render import SUPPORTED_GEOM_TYPES
+    from mujoco_warp.mps.robot import BatchedEngine as _MlxBatchedEngine
+    HAS_MLX = True
+except ImportError:
+    mx = None
+    SUPPORTED_GEOM_TYPES = ()
+    _MlxBatchedEngine = None
+    HAS_MLX = False
+
+class CudaWarpBatchedEngine:
+    """NVIDIA CUDA / Warp batched MuJoCo engine with identical API to MLX BatchedEngine."""
+
+    def __init__(self, mjm, nworld: int = 256, nconmax: int = 32, njmax: int = 128, **_kwargs):
+        import warp as wp
+        import mujoco_warp as mjw
+
+        self._wp = wp
+        self._mjw = mjw
+        wp.init()
+        self.device = wp.get_device('cuda:0') if wp.is_cuda_available() else wp.get_device('cpu')
+        self.mjm = mjm
+        self.nworld = int(nworld)
+        self.nq = int(mjm.nq)
+        self.nv = int(mjm.nv)
+        self.nu = int(mjm.nu)
+        self._graphs: dict[int, Any] = dict()
+        self._warmed = False
+
+        batch_sizes = dict(
+            body_pos = self.nworld,
+            body_quat = self.nworld,
+            jnt_stiffness = self.nworld,
+            dof_damping = self.nworld,
+            actuator_gainprm = self.nworld,
+            actuator_biasprm = self.nworld
+        )
+        with wp.ScopedDevice(self.device):
+            self.m = mjw.put_model(mjm, batch_sizes = batch_sizes)
+            if hasattr(self.m.opt, 'warn_overflow'):
+                self.m.opt.warn_overflow = 0
+            self.d = mjw.make_data(mjm, nworld = self.nworld, nconmax = nconmax, njmax = njmax)
+            self._gain_buf = np.broadcast_to(mjm.actuator_gainprm[None], (self.nworld, self.nu, 10)).astype(np.float32).copy()
+            self._bias_buf = np.broadcast_to(mjm.actuator_biasprm[None], (self.nworld, self.nu, 10)).astype(np.float32).copy()
+
+    def set_state(self, qpos, qvel):
+        wp = self._wp
+        q_arr = np.ascontiguousarray(qpos, dtype = np.float32)
+        v_arr = np.ascontiguousarray(qvel, dtype = np.float32)
+        with wp.ScopedDevice(self.device):
+            wp.copy(self.d.qpos, wp.array(q_arr, dtype = wp.float32, device = self.device))
+            wp.copy(self.d.qvel, wp.array(v_arr, dtype = wp.float32, device = self.device))
+            self.d.qacc_warmstart.zero_()
+            self.d.qacc.zero_()
+            self.d.time.zero_()
+
+    def get_state(self):
+        return self.d.qpos.numpy(), self.d.qvel.numpy()
+
+    def set_world_tables(
+        self,
+        world_ids,
+        body_pos = None,
+        body_quat = None,
+        jnt_stiffness = None,
+        dof_damping = None,
+        act_gainprm = None,
+        act_biasprm = None
+    ):
+        wp = self._wp
+        with wp.ScopedDevice(self.device):
+            if body_pos is not None:
+                arr = np.ascontiguousarray(body_pos, dtype = np.float32)
+                wp.copy(self.m.body_pos, wp.array(arr, dtype = self.m.body_pos.dtype, device = self.device))
+            if body_quat is not None:
+                arr = np.ascontiguousarray(body_quat, dtype = np.float32)
+                wp.copy(self.m.body_quat, wp.array(arr, dtype = self.m.body_quat.dtype, device = self.device))
+            if jnt_stiffness is not None:
+                arr = np.ascontiguousarray(jnt_stiffness, dtype = np.float32)
+                wp.copy(self.m.jnt_stiffness, wp.array(arr, dtype = wp.float32, device = self.device))
+            if dof_damping is not None:
+                arr = np.ascontiguousarray(dof_damping, dtype = np.float32)
+                wp.copy(self.m.dof_damping, wp.array(arr, dtype = wp.float32, device = self.device))
+            if act_gainprm is not None:
+                arr = np.asarray(act_gainprm, dtype = np.float32)
+                self._gain_buf[:, :, :arr.shape[-1]] = arr
+                wp.copy(self.m.actuator_gainprm, wp.array(self._gain_buf, dtype = self.m.actuator_gainprm.dtype, device = self.device))
+            if act_biasprm is not None:
+                arr = np.asarray(act_biasprm, dtype = np.float32)
+                self._bias_buf[:, :, :arr.shape[-1]] = arr
+                wp.copy(self.m.actuator_biasprm, wp.array(self._bias_buf, dtype = self.m.actuator_biasprm.dtype, device = self.device))
+
+    def flush_world_tables(self):
+        self._wp.synchronize_device(self.device)
+
+    def step(self, ctrl = None, substeps: int = 1, **_kwargs):
+        wp = self._wp
+        mjw = self._mjw
+        with wp.ScopedDevice(self.device):
+            if ctrl is not None:
+                c_arr = np.ascontiguousarray(np.asarray(ctrl), dtype = np.float32)
+                wp.copy(self.d.ctrl, wp.array(c_arr, dtype = wp.float32, device = self.device))
+            if self.device.is_cuda:
+                if not self._warmed:
+                    # JIT compile all Warp kernels before CUDA graph capture
+                    for _ in range(substeps):
+                        mjw.step(self.m, self.d)
+                    wp.synchronize_device(self.device)
+                    self._warmed = True
+                    return
+                graph = self._graphs.get(substeps)
+                if graph is None:
+                    with wp.ScopedCapture(device = self.device) as cap:
+                        for _ in range(substeps):
+                            mjw.step(self.m, self.d)
+                    graph = cap.graph
+                    self._graphs[substeps] = graph
+                wp.capture_launch(graph)
+            else:
+                for _ in range(substeps):
+                    mjw.step(self.m, self.d)
+
+def _use_mlx_backend():
+    env = os.environ.get('HUMANHAND2SIM_BACKEND', '').lower()
+    if env == 'cuda':
+        return False
+    if env == 'mlx':
+        return HAS_MLX
+    return HAS_MLX and not torch.cuda.is_available()
+
+BatchedEngine = _MlxBatchedEngine if _use_mlx_backend() else CudaWarpBatchedEngine
+
+def to_engine_ctrl(ctrl):
+    arr = to_numpy(ctrl)
+    return mx.array(arr) if _use_mlx_backend() else arr
 
 # real-to-sim agent
 
@@ -2032,7 +2166,7 @@ class SysIDSolver:
             for offset in range(window_len):
                 act = repeat(report.actions_sent[max(0, t_start + offset - latency)], 'a -> w a', w = w)
                 ctrl = synergy_2h_to_ctrl_40(act, finger_bias_10 = finger_bias)
-                engine.step(ctrl = mx.array(to_numpy(ctrl)), substeps = SUBSTEPS)
+                engine.step(ctrl = to_engine_ctrl(ctrl), substeps = SUBSTEPS)
 
                 if not divisible_by(offset, self.eval_stride) and offset != window_len - 1:
                     continue
@@ -3538,7 +3672,7 @@ def train_bimanual_bc(
             act_list.append(repeat(target_norm, 'a -> w a', w = num_worlds))
 
             noisy_act = (target_act + torch.randn((num_worlds, N_ACT), generator = gen) * act_noise).clamp(act_low, act_high)
-            engine.step(ctrl = mx.array(to_numpy(synergy_fn(noisy_act))), substeps = SUBSTEPS)
+            engine.step(ctrl = to_engine_ctrl(synergy_fn(noisy_act)), substeps = SUBSTEPS)
             if need_plan and exists(extract_bipartite_fn):
                 nq_t, nv_t = (to_tensor(a) for a in engine.get_state())
                 nst = cat((nq_t[:, hand_dof_start:], nv_t[:, hand_dof_start:], nq_t[:, :n_env_dofs]), dim = -1)
@@ -4247,7 +4381,7 @@ class PPOTrainer:
 
                 delayed_act = delay_buf.push(act_cmd)
                 ctrl = synergy_2h_to_ctrl_40(delayed_act, finger_bias_10 = finger_bias)
-                self.engine.step(ctrl = mx.array(to_numpy(ctrl)), substeps = SUBSTEPS)
+                self.engine.step(ctrl = to_engine_ctrl(ctrl), substeps = SUBSTEPS)
                 next_state = _pack_state(*(to_tensor(arr) for arr in self.engine.get_state()))
 
                 if record_wm:

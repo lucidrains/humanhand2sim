@@ -36,17 +36,16 @@ import cv2
 import librosa
 import mujoco
 import numpy as np
-import mlx.core as mx
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
-from mujoco_warp.mps.robot import BatchedEngine
 
 # humanhand2sim core & audio
 
 from humanhand2sim.contact import BipartiteContactHead, BipartiteContactSpec
 from humanhand2sim.humanhand2sim import (
     ActionDelayBuffer,
+    BatchedEngine,
     BimanualHandTracker,
     CTRL_DT,
     DIM_SIM_CONTEXT,
@@ -90,6 +89,7 @@ from humanhand2sim.humanhand2sim import (
     run_quiet,
     safe_norm,
     synergy_1h_to_ctrl_20,
+    to_engine_ctrl,
     to_numpy,
     to_tensor,
     train_bimanual_bc,
@@ -2311,7 +2311,7 @@ class ViolinSysIDSolver:
             for offset in range(window_len):
                 act = repeat(report.actions_sent[max(0, t_start + offset - latency)], 'a -> w a', w = w)
                 ctrl = violin_synergy_2h_to_ctrl_41(act, finger_bias_10 = finger_bias)
-                engine.step(ctrl = mx.array(to_numpy(ctrl)), substeps = SUBSTEPS)
+                engine.step(ctrl = to_engine_ctrl(ctrl), substeps = SUBSTEPS)
 
                 if not divisible_by(offset, self.eval_stride) and offset != window_len - 1:
                     continue
@@ -3462,7 +3462,7 @@ class ViolinPPOTrainer:
 
                 delayed_act = delay_buf.push(act_cmd)
                 ctrl = violin_synergy_2h_to_ctrl_41(delayed_act, finger_bias_10 = finger_bias)
-                self.engine.step(ctrl = mx.array(to_numpy(ctrl)), substeps = SUBSTEPS)
+                self.engine.step(ctrl = to_engine_ctrl(ctrl), substeps = SUBSTEPS)
                 next_state = _pack_violin_state(*(to_tensor(arr) for arr in self.engine.get_state()))
 
                 if record_bipartite:

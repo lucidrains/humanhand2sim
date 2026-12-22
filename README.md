@@ -46,6 +46,16 @@ Vivaldi — *Four Seasons: Spring*
 $ uv run train_shadow_violin.py
 ```
 
+### Clarinet
+
+Handel — *Music for the Royal Fireworks: La Réjouissance*
+
+<a href="./assets/clarinet_human2sim_3panel_audio.mp4"><img src="./assets/clarinet_human2sim_3panel_audio.webp" width="720px"></img></a>
+
+```bash
+$ uv run train_shadow_clarinet.py
+```
+
 ## Citations
 
 ```bibtex
