@@ -10,15 +10,16 @@
 #     "librosa",
 #     "matplotlib",
 #     "mediapipe",
-#     "mlx",
+#     "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
 #     "mujoco>=3.12,<4",
-#     "mujoco-warp-lucidrains-fork[mlx]",
+#     "mujoco-warp-lucidrains-fork[mlx]; sys_platform == 'darwin' and platform_machine == 'arm64'",
+#     "mujoco-warp-lucidrains-fork; sys_platform != 'darwin' or platform_machine != 'arm64'",
 #     "numpy",
 #     "opencv-python-headless",
 #     "pillow",
 #     "pydantic-ai-slim[openai,huggingface]",
 #     "seaborn",
-#     "supermimic-pytorch",
+#     "supermimic-pytorch>=0.5.0",
 #     "torch>=2.5",
 #     "torch-einops-utils>=0.2.10",
 #     "x-mlps-pytorch",
@@ -327,7 +328,10 @@ def train(
     init_action = sched.event_init_a[0]
     realsim_agent = RealToSimAgent(model_spec = realsim_model)
     sysid = SysIDSolver(n_candidates = sysid_candidates, n_generations = sysid_generations)
-    cotrainer = SuperMimicCoTrainer(stop_frac = supermimic_stop_frac) if use_supermimic else None
+    cotrainer = (
+        SuperMimicCoTrainer.for_schedule(sched, stop_frac = supermimic_stop_frac)
+        if (use_supermimic and not use_vision and not use_contact_plan) else None
+    )
     critic_obs_dim = PIANO_CRITIC_OBS_DIM if asymmetric_critic else OBS_DIM
 
     def make_policy(init_log_std = bc_log_std):

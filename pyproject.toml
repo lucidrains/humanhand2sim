@@ -1,6 +1,6 @@
 [project]
 name = "humanhand2sim"
-version = "0.0.3"
+version = "0.0.4"
 description = "Implementation of HumanHand2Sim"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -36,7 +36,7 @@ dependencies = [
     "numpy",
     "opencv-python-headless",
     "pydantic-ai-slim[openai,huggingface]",
-    "supermimic-pytorch",
+    "supermimic-pytorch>=0.5.0",
     "torch>=2.5",
     "torch-einops-utils>=0.2.10",
     "x-mlps-pytorch",

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 import time
-import copy
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -36,17 +35,15 @@ import cv2
 import librosa
 import mujoco
 import numpy as np
-import mediapipe as mp
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision as mp_vision
 
 # humanhand2sim core & audio
 
-from humanhand2sim.contact import BipartiteContactHead, BipartiteContactSpec
+from humanhand2sim.contact import BipartiteContactSpec
 from humanhand2sim.humanhand2sim import (
     ActionDelayBuffer,
+    BasePPOTrainer,
     BatchedEngine,
-    BimanualHandTracker,
+    ROIBimanualHandTracker,
     CTRL_DT,
     DIM_SIM_CONTEXT,
     ExtraContact,
@@ -65,29 +62,26 @@ from humanhand2sim.humanhand2sim import (
     ScoreEval,
     ShadowHandSceneBuilder,
     ShadowKinematics,
-    ShadowVisionRig,
     SignalExtractor,
-    SimEditConfig,
     TEMPLATE_ENV,
+    WorldModelRollout,
     _coerce_signal_reports,
     apply_body_world_params_to_engine,
     apply_overrides,
     apply_proposal_to_edits,
-    cosine_anneal,
     default,
     divisible_by,
     exists,
     find_local_peaks_1d,
     gaussian_smooth_1d,
-    interp_1d,
     load_video_frames,
     make_generator,
     match_onsets,
-    ppo_step_update,
     render_shadow_frames,
     rollout_bimanual,
     run_quiet,
     safe_norm,
+    soft_step,
     synergy_1h_to_ctrl_20,
     to_engine_ctrl,
     to_numpy,
@@ -167,12 +161,12 @@ STRING_STOP_THRESH = 0.0030                 # 3.0 mm fingerboard string press
 STRING_STOP_RELEASE = 0.0014
 BOW_CONTACT_THRESH = 0.0022                 # 2.2 mm bow-string normal deflection
 BOW_CONTACT_RELEASE = 0.0010
-BOW_OVERPRESS_THRESH = 0.0068               # 6.8 mm Schelleng maximum-force threshold (above -> aperiodic rosin crunch/screech!)
+BOW_OVERPRESS_THRESH = 0.0068               # 6.8 mm Schelleng maximum-force threshold (above -> aperiodic rosin crunch/screech)
 BOW_SPEED_THRESH = 0.075                    # m/s minimum Helmholtz slip-stick bow speed (Schelleng turnaround floor)
 
 # Real 60g François Tourte violin bow held by the right Shadow Hand in perpendicular violinist orientation:
 # In rh_palm local frame (-90 deg forearm Z rotation): +X = world +Y (frog->tip), +Y = world +Z (up), +Z = world +X (toward violin).
-# The 4 fingertips (Index=+33mm .. Pinky=-33mm) drape directly over the stick while Thumb opposes the frog underneath/behind!
+# The 4 fingertips (Index=+33mm .. Pinky=-33mm) drape directly over the stick while Thumb opposes the frog underneath/behind
 BOW_PIVOT_LOCAL_POS = (0.000, -0.088, 0.125)
 BOW_HAIR_LOCAL_Y = -0.016                   # horsehair ribbon 16 mm below pernambuco stick
 BOW_HAIR_X0 = -0.018                        # hair start at ebony frog ferrule
@@ -187,7 +181,7 @@ VIOLIN_HAND_BASE_POS = (
 # 28-D violin action bounds:
 # Left hand [0:14]:  [0:3] slide | [3] WRJ2 | [4] THJ5 | [5:9] abduct | [9] THJ4 | [10:14] finger press
 # Right hand [14:28]: [0:3] slide (tx=sounding, ty=bow stroke, tz=elevation) | [3] WRJ2 (bow yaw) |
-#                     [4] rh_roll (symmetric forearm pronation bow-plane crossing!) | [5:9] grip spread |
+#                     [4] rh_roll (symmetric forearm pronation bow-plane crossing) | [5:9] grip spread |
 #                     [9] THJ4 (thumb frog clamp) | [10:14] FF/MF/RF/LF bow-stick balance & pronation
 
 VIOLIN_ACT_LOW_LH = tensor([-0.20, -0.10, -0.055, -0.35, -0.65, -0.32, -0.32, -0.32, -0.32, 0., -0.25, -0.25, -0.25, -0.25])
@@ -307,7 +301,7 @@ DEFAULT_REAL_VIOLIN_PARAMS = ViolinPhysicsParams(
     finger_kp_scale = 0.66,
     hand_damping_scale = 1.35,
     action_latency = 1,
-    # LH [0:5]: 5 finger press biases; RH [5]: forearm bow-plane bias (-0.016 rad = ~4.2mm shift at strings!), [6:10]: 4-finger bow-hold biases
+    # LH [0:5]: 5 finger press biases; RH [5]: forearm bow-plane bias (-0.016 rad = ~4.2mm shift at strings), [6:10]: 4-finger bow-hold biases
     finger_bias = (0.036, -0.048, 0.038, -0.045, 0.042, -0.016, -0.038, 0.032, -0.040, 0.035),
     obs_noise_std = 0.0009
 )
@@ -358,13 +352,13 @@ def midi_to_string_stop(midi, prev_string = None):
             # Prefer first position (0..7) on natural string, minor hysteresis for previous string
             pos_cost = 0. if semi <= 7 else (semi - 7) * 1.2
             open_bonus = -0.3 if semi == 0 else 0.
-            switch_cost = 0. if (prev_string is None or s_idx == prev_string) else 0.15
+            switch_cost = 0. if (not exists(prev_string) or s_idx == prev_string) else 0.15
             cost = pos_cost + open_bonus + switch_cost
             cand = (cost, s_idx, semi)
-            if best is None or cand < best:
+            if not exists(best) or cand < best:
                 best = cand
 
-    if best is None:
+    if not exists(best):
         s_idx = 0 if midi < STRING_OPEN_MIDI[0] else 3
         semi = max(0, min(12, midi - STRING_OPEN_MIDI[s_idx]))
     else:
@@ -382,7 +376,7 @@ def midi_to_string_stop(midi, prev_string = None):
     elif semi == 7:
         finger = 4
     elif semi <= 9:
-        finger = 4                          # authentic extended 4th finger (e.g. C#6 in Vivaldi Spring without big shift!)
+        finger = 4                          # authentic extended 4th finger (e.g. C#6 in Vivaldi Spring without big shift)
     else:
         finger = 4
     return s_idx, semi, finger
@@ -461,7 +455,7 @@ def violin_synergy_rh_to_ctrl_21(
     grip = act[..., 10:14]
     bases = tensor(finger_flex_bases, dtype = act.dtype, device = act.device)
     slopes = tensor(finger_flex_slopes, dtype = act.dtype, device = act.device)
-    # Finger-length-compensated violinist arch: all 4 fingertips align cleanly over the octagonal bow stick!
+    # Finger-length-compensated violinist arch: all 4 fingertips align cleanly over the octagonal bow stick
     flex = (bases + slopes * grip.clamp(min = 0.)).clamp(*finger_flex_bounds)
     # When opening hand (grip < 0.20), smoothly extend distal phalanges clear of stick
     open_scale = ((grip - 0.05) / 0.25).clamp(0., 1.)
@@ -501,7 +495,7 @@ class ViolinSceneBuilder(ShadowHandSceneBuilder):
     rh_arm_base_kp = 1800.                  # crisp bow-arm elevation servo for clean bariolage string crossings
     lh_arm_damp = 58.                       # critically damped left hand (zeta~1.04) eliminates shift overshoot & pitch wobble
     rh_arm_damp = 56.                       # critically damped bow arm tracks rapid string crossings cleanly
-    bow_pitch_stiffness = 0.38              # soft thumb-crease fulcrum (0 fake offset: 60g gravity alone drops tip -13 deg!)
+    bow_pitch_stiffness = 0.38              # soft thumb-crease fulcrum (0 fake offset: 60g gravity alone drops tip -13 deg)
     bow_pitch_damping = 0.075
     stop_stiffness = 120.
     stop_springref = -0.0014
@@ -570,7 +564,7 @@ class ViolinSceneBuilder(ShadowHandSceneBuilder):
         meshes, mesh_rename = self._collect_meshes(root, prefix)
 
         forearm = root.find('worldbody').find(f"body[@name='{prefix}_forearm']")
-        # Right hand approaches perpendicularly (-90 deg world Z) from bridge/body side (-X), palm down over bow stick!
+        # Right hand approaches perpendicularly (-90 deg world Z) from bridge/body side (-X), palm down over bow stick
         forearm_quat = '0.707107 0.000000 0.707107 0.000000' if is_right else self._forearm_quat_for_tilt(self.lh_forearm_tilt_deg)
         forearm.attrib.update(pos = '0 0 0', quat = forearm_quat)
         forearm.attrib.pop('childclass', None)
@@ -597,7 +591,7 @@ class ViolinSceneBuilder(ShadowHandSceneBuilder):
 
         self._patch_hand_bodies(mount, prefix, mesh_rename)
 
-        # LH fingertips contact fingerboard strings (1 <-> 2); RH fingertips physically grip the Tourte bow (32 <-> 16)!
+        # LH fingertips contact fingerboard strings (1 <-> 2); RH fingertips physically grip the Tourte bow (32 <-> 16)
         for geom in mount.iter('geom'):
             gname = geom.attrib.get('name', '')
             if gname.startswith('lh_tip_col_'):
@@ -755,7 +749,7 @@ class ViolinHandIK:
     finger_ref_press = 0.72
     finger_init_press = 0.66
     thumb_idle_press = 0.05
-    finger_idle_press = 0.48                # authentic violinist hover ~13mm air gap above fingerboard (1-frame drop, zero string touch!)
+    finger_idle_press = 0.48                # authentic violinist hover ~13mm air gap above fingerboard (1-frame drop, zero string touch)
     reg_weights = (0.05, 0.15, 4., 4., 1., 0.15)
     reg_scale = 1e-3
     damping_eps = 1e-5
@@ -834,7 +828,7 @@ class ViolinHandIK:
         radial_out = (BOW_COL_RAD + BOW_HAIR_RAD) - press_depth + hover_lift
         contact_xyz = str_pos - normal * radial_out + tensor([0., 0., sag_comp_z])
 
-        # Exact symmetric forearm pronation angle: rh_roll = +phi aligns bow hair with arched string tangent!
+        # Exact symmetric forearm pronation angle: rh_roll = +phi aligns bow hair with arched string tangent
         act = VIOLIN_NEUTRAL_RH.clone()
         act[3] = 0.                                            # WRJ2 = 0 (bow strictly perpendicular to strings)
         act[4] = max(VIOLIN_ACT_LOW_RH[4].item(), min(VIOLIN_ACT_HIGH_RH[4].item(), phi))
@@ -984,127 +978,21 @@ def ensure_violin_clip(
 
     return mp4_path, wav_path
 
-class ViolinBimanualHandTracker(BimanualHandTracker):
+class ViolinBimanualHandTracker(ROIBimanualHandTracker):
     """MediaPipe 42-pt bimanual tracker with adaptive per-hand ROI fallback for violinists."""
     min_confidence = 0.16
-    split_frac = 0.54                       # bow hand (RH) on image left < split_frac; fingerboard (LH) >= split_frac
+    split_frac = 0.54
     roi_half_w = 155
     roi_half_h = 155
-    roi_size = (448, 448)
     hand_ema = 0.78
-    smooth_sigma = 0.85
-
-    def _detect_roi(self, detector, frame, center_uv):
-        h, w = frame.shape[:2]
-        cx, cy = int(round(center_uv[0])), int(round(center_uv[1]))
-        x0 = max(0, min(w - 2 * self.roi_half_w, cx - self.roi_half_w))
-        y0 = max(0, min(h - 2 * self.roi_half_h, cy - self.roi_half_h))
-        x1 = min(w, x0 + 2 * self.roi_half_w)
-        y1 = min(h, y0 + 2 * self.roi_half_h)
-        roi = cv2.resize(frame[y0:y1, x0:x1], self.roi_size, interpolation = cv2.INTER_CUBIC)
-        res = detector.detect(mp.Image(image_format = mp.ImageFormat.SRGB, data = np.ascontiguousarray(roi)))
-        if not res.hand_landmarks:
-            return None
-        # Pick landmark set closest to ROI center
-        rw, rh = x1 - x0, y1 - y0
-        best = min(
-            res.hand_landmarks,
-            key = lambda lms: (lms[0].x - 0.5) ** 2 + (lms[0].y - 0.5) ** 2
-        )
-        return tensor([(x0 + pt.x * rw, y0 + pt.y * rh, pt.z) for pt in best])
-
-    def track(self, frames_rgb):
-        model_path = self.ensure_model()
-        num_frames, height, width = frames_rgb.shape[:3]
-        options = mp_vision.HandLandmarkerOptions(
-            base_options = mp_python.BaseOptions(model_asset_path = str(model_path)),
-            num_hands = N_HANDS,
-            min_hand_detection_confidence = self.min_confidence,
-            min_hand_presence_confidence = self.min_confidence,
-            min_tracking_confidence = self.min_confidence
-        )
-        detector = mp_vision.HandLandmarker.create_from_options(options)
-
-        lm_shape = (num_frames, self.num_landmarks, 3)
-        # side 0 = LH (fingerboard, right side of image); side 1 = RH (bow, left side of image)
-        lh_buf = full(lm_shape, float('nan'))
-        rh_buf = full(lm_shape, float('nan'))
-        lh_det = zeros(num_frames, dtype = torch.bool)
-        rh_det = zeros(num_frames, dtype = torch.bool)
-        sampled = zeros(num_frames, dtype = torch.bool)
-
-        split_x = self.split_frac * width
-        # Dynamically bootstrap (anchor_rh, anchor_lh, split_x) from the first full-frame 2-hand detection
-        anchor_rh = [0.35 * width, 0.65 * height]
-        anchor_lh = [0.75 * width, 0.50 * height]
-        for probe_idx in range(0, min(num_frames, 120), max(1, self.frame_stride * 2)):
-            probe_res = detector.detect(mp.Image(image_format = mp.ImageFormat.SRGB, data = np.ascontiguousarray(frames_rgb[probe_idx])))
-            if probe_res.hand_landmarks and len(probe_res.hand_landmarks) >= 2:
-                pts_p = sorted(
-                    [tensor([(pt.x * width, pt.y * height, pt.z) for pt in lms]) for lms in probe_res.hand_landmarks],
-                    key = lambda t: t[0, 0].item()
-                )
-                anchor_rh = [pts_p[0][9, 0].item(), pts_p[0][9, 1].item()]
-                anchor_lh = [pts_p[-1][9, 0].item(), pts_p[-1][9, 1].item()]
-                split_x = 0.5 * (anchor_rh[0] + anchor_lh[0])
-                break
-
-        for frame_idx in range(0, num_frames, max(1, self.frame_stride)):
-            sampled[frame_idx] = True
-            frame = frames_rgb[frame_idx]
-            res = detector.detect(mp.Image(image_format = mp.ImageFormat.SRGB, data = np.ascontiguousarray(frame)))
-
-            found_lh = None
-            found_rh = None
-            if res.hand_landmarks:
-                pts_list = [tensor([(pt.x * width, pt.y * height, pt.z) for pt in lms]) for lms in res.hand_landmarks]
-                pts_list.sort(key = lambda t: t[0, 0].item())
-                if len(pts_list) >= 2:
-                    found_rh, found_lh = pts_list[0], pts_list[-1]
-                else:
-                    cand = pts_list[0]
-                    if cand[0, 0].item() >= split_x:
-                        found_lh = cand
-                    else:
-                        found_rh = cand
-
-            # Adaptive zoomed ROI fallback for any missed hand
-            if not exists(found_lh):
-                roi_pt = self._detect_roi(detector, frame, anchor_lh)
-                if exists(roi_pt) and roi_pt[0, 0].item() >= split_x - 30.:
-                    found_lh = roi_pt
-            if not exists(found_rh):
-                roi_pt = self._detect_roi(detector, frame, anchor_rh)
-                if exists(roi_pt) and roi_pt[0, 0].item() < split_x + 30.:
-                    found_rh = roi_pt
-
-            if exists(found_lh):
-                lh_buf[frame_idx] = found_lh
-                lh_det[frame_idx] = True
-                anchor_lh[0] = self.hand_ema * anchor_lh[0] + (1. - self.hand_ema) * found_lh[9, 0].item()
-                anchor_lh[1] = self.hand_ema * anchor_lh[1] + (1. - self.hand_ema) * found_lh[9, 1].item()
-            if exists(found_rh):
-                rh_buf[frame_idx] = found_rh
-                rh_det[frame_idx] = True
-                anchor_rh[0] = self.hand_ema * anchor_rh[0] + (1. - self.hand_ema) * found_rh[9, 0].item()
-                anchor_rh[1] = self.hand_ema * anchor_rh[1] + (1. - self.hand_ema) * found_rh[9, 1].item()
-
-        detector.close()
-        steps = arange(num_frames, dtype = torch.float32)
-
-        def smooth(buf, det):
-            valid = det.nonzero(as_tuple = True)[0]
-            assert len(valid) >= self.min_valid_frames, 'MediaPipe violin hand tracking failed'
-            return gaussian_smooth_1d(interp_1d(steps, valid.float(), buf[valid]), sigma = self.smooth_sigma, dim = 0)
-
-        lh_smooth = smooth(lh_buf, lh_det)
-        rh_smooth = smooth(rh_buf, rh_det)
-        return dict(
-            lh_lm21_px = lh_smooth,
-            rh_lm21_px = rh_smooth,
-            lh_det_rate = tensor([lh_det[sampled].float().mean().item()]),
-            rh_det_rate = tensor([rh_det[sampled].float().mean().item()])
-        )
+    split_axis = 0
+    first_is_lh = False
+    sort_landmark = 0
+    init_first_frac = (0.35, 0.65)
+    init_second_frac = (0.75, 0.50)
+    probe_max_frames = 120
+    roi_margin_px = 30.
+    failure_label = 'violin'
 
 class ViolinDetector:
     """Calibrate violin ebony fingerboard line, nut/bridge sounding point & bow axis directly from video."""
@@ -1459,7 +1347,7 @@ class ViolinHandRetargeter:
                 target[2] += self.lh_sag_comp_z
                 lh_cache[key] = self.ik.solve_left_stop(model, data, ev.finger_hint, target)
 
-        # Precompute Right Hand bow endpoints along each string (linear in stroke_y keeps hair parallel to tangent!)
+        # Precompute Right Hand bow endpoints along each string (linear in stroke_y keeps hair parallel to tangent)
         rh_bow_end = dict()
         rh_bow_hover = dict()
         for s_idx in range(N_STRINGS):
@@ -1497,7 +1385,7 @@ class ViolinHandRetargeter:
             same_phrase = exists(next_ev) and (next_gap < self.rest_gap_steps) and (not next_change)
             phrase_end = min(total_steps, next_ev.start_step) if same_phrase else release
 
-            # Left hand: hold cleanly through exact bow turnaround (phrase_end), switching right at onset!
+            # Left hand: hold cleanly through exact bow turnaround (phrase_end), switching right at onset
             if idx == 0 or gap >= self.rest_gap_steps:
                 app_start = max(prev_rel, onset - self.pre_steps)
                 if app_start < onset:
@@ -1514,7 +1402,7 @@ class ViolinHandRetargeter:
                 alpha = rearrange(arange(1, span, dtype = torch.float32) / span, 't -> t 1')
                 traj_lh[prev_rel:onset] = torch.lerp(anchor, stop_act, alpha)
 
-            # Seat/shift left hand 1 step into the bow turnaround so finger lands cleanly before bow accelerates!
+            # Seat/shift left hand 1 step into the bow turnaround so finger lands cleanly before bow accelerates
             if onset > 0 and (idx == 0 or gap >= self.rest_gap_steps or string_change or ev.note_idx != prev_ev.note_idx):
                 if ev.stop_semitone > 0:
                     traj_lh[onset - 1] = stop_act
@@ -1534,7 +1422,7 @@ class ViolinHandRetargeter:
                 # Fresh phrase start from rest: position cleanly at starting bow end during hover approach
                 y0 = 0.055 if ev.bow_dir < 0 else -0.055
             else:
-                # Continuous bow position from exact end of previous note — NEVER teleport!
+                # Continuous bow position from exact end of previous note — NEVER teleport
                 y0 = cur_bow_y
             y1 = max(-0.088, min(0.088, y0 + ev.bow_dir * stroke_span))
             # If near edge and stroke would be cramped, smoothly re-center within bounds
@@ -1557,7 +1445,7 @@ class ViolinHandRetargeter:
                         seg_r[:, 2] += 0.016 * torch.sin(math.pi * alpha[:, 0])
                     traj_rh[cross_start:onset] = seg_r
 
-            # Cosine S-curve stroke: 1-step anticipatory bow lead aligns physical hair zero-crossing with exact note onset!
+            # Cosine S-curve stroke: 1-step anticipatory bow lead aligns physical hair zero-crossing with exact note onset
             for k in range(n_bow):
                 frac = (k + 0.5) / n_bow
                 s_curve = 0.5 * (1. - math.cos(math.pi * frac))
@@ -1781,7 +1669,7 @@ def extract_violin_note_events_from_state(phys_state, min_note_steps = 4, rev_ve
                 and (t - cur_start) >= min_note_steps
                 and (t + 1) < total_steps and vel[t + 1] * bdir >= rev_vel_thresh
             )
-            is_new = (cur_note is None) or (note_idx != cur_note) or sustained_rev
+            is_new = (not exists(cur_note)) or (note_idx != cur_note) or sustained_rev
             if is_new and note_idx >= 0:
                 next_ok = False
                 if (t + 1) < total_steps and act[t + 1]:
@@ -1846,7 +1734,7 @@ class ViolinSynthesizer:
         idx0 = t_sample.long().clamp(0, num_steps - 2)
         frac = t_sample - idx0.double()
 
-        # Authentic bow-reversal dip ONLY on true sustained direction reversals (never on zero-velocity micro-jitter!)
+        # Authentic bow-reversal dip ONLY on true sustained direction reversals (never on zero-velocity micro-jitter)
         art_env = ones(num_steps, dtype = torch.float32)
         prev_v = shift_right(bow_vel, 1, dim = 0, pad_value = 0.)
         hard_rev = (prev_v * bow_vel) < -(0.045 ** 2)
@@ -1858,7 +1746,7 @@ class ViolinSynthesizer:
                 continue
             screech_ctrl = screech[:, s_idx].double().clamp(0., 1.)
             hz_raw = freq_hz[:, s_idx].double().clamp(min = 150., max = 2400.)
-            # Hold last sounding pitch across brief release decays so fading tails never jump to open string!
+            # Hold last sounding pitch across brief release decays so fading tails never jump to open string
             hz_ctrl = hz_raw.clone()
             last_hz = float(STRING_OPEN_HZ[s_idx])
             active_flag = (bow_active[:, s_idx] > 0.08).tolist()
@@ -1893,7 +1781,7 @@ class ViolinSynthesizer:
                 b_gain = self._body_gain(h_freq)
                 str_wave = str_wave + (b_gain * nyq_mask / (h ** 1.12)) * torch.sin(h * phase)
 
-            # Schelleng overpress collapses clean periodic Helmholtz tone into gritty subharmonic + broadband rosin crunch!
+            # Schelleng overpress collapses clean periodic Helmholtz tone into gritty subharmonic + broadband rosin crunch
             raw_noise = torch.randn(num_samples, generator = gen, dtype = torch.float64)
             rosin = raw_noise * self.rosin_noise_gain
             # Subharmonic chatter (~0.37*f0) + broadband rosin crunch when screech > 0
@@ -2052,7 +1940,7 @@ class ViolinRealRobotEnv:
         score, phys_state = evaluate_violin_performance(
             trace.qpos, self._gt_events, kin = self._kin, violin_params = self.__true_params
         )
-        # Synthesize the real violin's acoustic microphone recording (zero leakage of __true_params!)
+        # Synthesize the real violin's acoustic microphone recording (zero leakage of __true_params)
         audio_wav = ViolinSynthesizer().synthesize_from_state(phys_state)
         return ViolinRealTestReport(
             test_name = test_name,
@@ -2185,7 +2073,7 @@ class ViolinSysIDSolver:
         return weights.square()
 
     def _build_audio_pitch_anchors(self, model, reports):
-        """Extract stopped-note microphone pitch anchors purely from recorded real audio (breaks fretless +dx/-dx symmetry!)."""
+        """Extract stopped-note microphone pitch anchors purely from recorded real audio (breaks fretless +dx/-dx symmetry)."""
         kin = ViolinKinematics(model)
         anchors = []
         for report in reports:
@@ -2262,20 +2150,20 @@ class ViolinSysIDSolver:
 
             str_y = anc['str_y'][None, :, None]
             str_z = (FB_STRING_Z - anc['q_stop_s'])[None, :, None]
-            # Pick the finger closest radially to the stopped string (smoothly handles candidate dy/dz offsets!)
+            # Pick the finger closest radially to the stopped string (smoothly handles candidate dy/dz offsets)
             rad = torch.hypot(loc_y - str_y, loc_z - str_z)
             # Soft-min over fingers contacting within 20mm (falls back cleanly to closest finger)
             on_str = (rad <= STOP_COL_RAD + 0.0046 + 0.0055) & (loc_x >= FB_START_X - 0.01) & (loc_x <= NUT_X + 0.015)
             x_masked = where(on_str, loc_x, full(loc_x.shape, 1e3, dtype = torch.float64))
             min_x, _ = x_masked.min(dim = -1)
             closest_f = rad.argmin(dim = -1, keepdim = True)
-            fallback_x = loc_x.gather(-1, closest_f).squeeze(-1)
+            fallback_x = rearrange(loc_x.gather(-1, closest_f), '... 1 -> ...')
             stop_x = where(on_str.any(dim = -1), min_x, fallback_x)
 
             l_eff = (stop_x - BRIDGE_X).clamp(min = VIOLIN_SCALE_LEN * 0.45, max = VIOLIN_SCALE_LEN)
             f_pred = anc['f_open'][None, :] * (VIOLIN_SCALE_LEN / l_eff)
             err_semi = 12. * torch.log2(f_pred / anc['f0_mic'][None, :])
-            # Robust Huber + median pitch residual (immune to occasional pYIN octave glitches; convex in violin_dx!)
+            # Robust Huber + median pitch residual (immune to occasional pYIN octave glitches; convex in violin_dx)
             med_sq = err_semi.abs().median(dim = 1).values.clamp(max = 1.5).square()
             trim_sq = err_semi.clamp(-0.9, 0.9).square().mean(dim = 1)
             loss_acc = loss_acc + 0.6 * med_sq + 0.4 * trim_sq
@@ -2415,7 +2303,7 @@ class ViolinSysIDSolver:
             _, per_finger = self._evaluate(run.engine, run.model, reports, latency, window, run.hand_weights_sq, cands, 'fingers')
             elite_idx = per_finger.argsort(dim = 0)[:run.num_elites]
             elites = b_cands.gather(0, elite_idx)
-            top_loss = per_finger.gather(0, elite_idx[:1]).squeeze(0)
+            top_loss = rearrange(per_finger.gather(0, elite_idx[:1]), '1 d -> d')
 
             improved = top_loss < b_best_loss
             b_best_loss = where(improved, top_loss, b_best_loss)
@@ -2572,7 +2460,7 @@ def build_violin_failure_digest(
     gap,
     tail_steps = 3
 ):
-    """Build typed FailureDigest JSON for pydantic-ai RealToSimAgent (reusing core agent unchanged!)."""
+    """Build typed FailureDigest JSON for pydantic-ai RealToSimAgent (reusing core agent unchanged)."""
     score = report.score_eval
     num_steps = size(report.violin_q, '[t] k')
     stops = to_tensor(note_stop_pos)
@@ -2698,7 +2586,7 @@ class ViolinRewardWeights:
     # Left hand (fingerboard stop + fretless intonation)
     stop_progress = 9.0
     stop_hit = 7.0
-    intonation_x = 9.0                      # strong fretless longitudinal intonation gradient (< 1.5 mm = < 12 cents!)
+    intonation_x = 9.0                      # strong fretless longitudinal intonation gradient (< 1.5 mm = < 12 cents)
     intonation_y = 3.0
     intonation_z = 2.0
     open_clear = 8.0                        # keep string cleanly open when cur_semi == 0
@@ -2709,10 +2597,10 @@ class ViolinRewardWeights:
     bow_hit = 9.5
     bow_vel = 5.5
     bow_angle = 4.5                         # dense tangent-plane alignment across all 4 arched strings
-    bow_sounding = 9.0                      # dense contact-surface reach eliminates zero-gradient contact cliff!
+    bow_sounding = 9.0                      # dense contact-surface reach eliminates zero-gradient contact cliff
     bow_graze = 20.                         # clean single-string selectivity
     bow_release = 8.5                       # crisp bow lift outside grace window
-    # Coupled bimanual harmony bonus (BOTH hands in tune + bowing cleanly simultaneously!)
+    # Coupled bimanual harmony bonus (BOTH hands in tune + bowing cleanly simultaneously)
     harmony_bonus = 16.0
     overpress = 0.9
     smooth = 0.05
@@ -2736,13 +2624,13 @@ class ViolinSchedule(Module):
     target_stop_depth = 0.0055
     target_bow_depth = 0.0044
     overpress_stop = 0.0110
-    overpress_bow = BOW_OVERPRESS_THRESH    # 6.8 mm Schelleng overpress ceiling — penalize rosin crunch!
+    overpress_bow = BOW_OVERPRESS_THRESH    # 6.8 mm Schelleng overpress ceiling — penalize rosin crunch
     target_bow_speed = 0.22
     fb_clear_z_floor = VIOLIN_FRAME_POS[2] + FB_STRING_Z + 0.018
-    x_intone_scale = 0.0042                 # 4.2 mm exponential intonation kernel -> pulls within 1-2 mm (< 15 cents)!
+    x_intone_scale = 0.0042                 # 4.2 mm exponential intonation kernel -> pulls within 1-2 mm (< 15 cents)
     y_intone_scale = 0.0070
     z_intone_scale = 0.0120
-    # Residual action authority on top of retargeted human violin prior (covers >2.5x real pose + sag without exploding exploration!)
+    # Residual action authority on top of retargeted human violin prior (covers >2.5x real pose + sag without exploding exploration)
     residual_scale_lh = (0.018, 0.016, 0.016, 0.10, 0.15, 0.12, 0.12, 0.12, 0.12, 0.40, 0.48, 0.48, 0.48, 0.48)
     residual_scale_rh = (0.014, 0.025, 0.018, 0.08, 0.065, 0.08, 0.08, 0.08, 0.08, 0.12, 0.18, 0.15, 0.15, 0.18)
 
@@ -2890,6 +2778,16 @@ class ViolinSchedule(Module):
         base = self.a_retarget[step_idx.clamp(0, self.total_steps - 1)]
         return (base + self.res_scale * action_norm).clamp(self.act_low, self.act_high)
 
+    @property
+    def supermimic_spec(self):
+        return dict(
+            dim_state = VIOLIN_DIM_STATE,
+            dim_action = N_ACT,
+            dim_sim_context = DIM_SIM_CONTEXT,
+            num_contacts = N_VIOLIN_DOFS,
+            contact_thresh = tensor([STRING_STOP_THRESH] * N_STRINGS + [BOW_CONTACT_THRESH] * N_STRINGS)
+        )
+
     def build_obs(self, step_idx, state, prev_act):
         step_c = step_idx.clamp(0, self.total_steps - 1)
         q_hand, dq_hand, vln_q = state.split((N_VIOLIN_STATE_HAND, N_VIOLIN_STATE_HAND, N_VIOLIN_DOFS), dim = -1)
@@ -2935,7 +2833,8 @@ class ViolinSchedule(Module):
         prev_act,
         action_norm,
         edit_tensors,
-        prior_weight = 0.
+        prior_weight = 0.,
+        differentiable = False
     ):
         w = self.weights
         step_c = step_idx.clamp(0, self.total_steps - 1)
@@ -2947,7 +2846,7 @@ class ViolinSchedule(Module):
         lh_tips = tips[:, 0]                                    # (B, 5, 3)
         bow_frog, bow_tip = bow_pts[:, 0], bow_pts[:, 1]
         bow_dir = bow_tip - bow_frog
-        bow_dir = bow_dir / bow_dir.norm(dim = -1, keepdim = True).clamp(min = 1e-6)
+        bow_dir = bow_dir / rearrange(safe_norm(bow_dir).clamp(min = 1e-6), 'b -> b 1')
 
         ev_ids = self.event_id[step_c]
         active = self.is_active[step_c]
@@ -2962,22 +2861,22 @@ class ViolinSchedule(Module):
         extra_boost = edit_tensors['extra_boost'][ev_ids]
         tgt_bow_depth = edit_tensors['target_ang'][ev_ids].clamp(0.0034, 0.0062)
 
-        # --- 1. Left Hand (Fingerboard Stop & Fretless Intonation) ---
+        # 1. Left Hand (Fingerboard Stop & Fretless Intonation)
         tgt_stop_xyz = batched_index_select(world_stops, cur_n, dim = 1).clone()
         tgt_stop_xyz[:, :2] = tgt_stop_xyz[:, :2] + edit_tensors['xy_nudge'][ev_ids]
         stop_q_s = batched_index_select(q_stop, cur_s, dim = 1)
         s_onehot = F.one_hot(cur_s, N_STRINGS).float()
 
         stop_prog = (stop_q_s / self.target_stop_depth).clamp(0., 1.)
-        stop_hit = (stop_q_s >= STRING_STOP_THRESH).float()
+        stop_hit = soft_step(stop_q_s - STRING_STOP_THRESH, 1800., differentiable)
         stop_over = (stop_q_s - self.overpress_stop).clamp(min = 0.) * 200.
 
         if self.use_human_prior:
             tip_f = batched_index_select(lh_tips, cur_f.clamp(1, 4), dim = 1)
-            dx = (tip_f[:, 0] - tgt_stop_xyz[:, 0]).abs()
-            dy = (tip_f[:, 1] - tgt_stop_xyz[:, 1]).abs()
+            dx = torch.sqrt((tip_f[:, 0] - tgt_stop_xyz[:, 0]).square() + 1e-8)
+            dy = torch.sqrt((tip_f[:, 1] - tgt_stop_xyz[:, 1]).square() + 1e-8)
             dz_goal = tgt_stop_xyz[:, 2] - (0.0015 + edit_tensors['z_nudge'][ev_ids]) * (lh_prep * is_stopped) + 0.022 * (1. - lh_prep * is_stopped)
-            dz = (tip_f[:, 2] - dz_goal).abs()
+            dz = torch.sqrt((tip_f[:, 2] - dz_goal).square() + 1e-8)
 
             intone_rew = (
                 w.intonation_x * torch.exp(-dx / self.x_intone_scale)
@@ -2988,15 +2887,18 @@ class ViolinSchedule(Module):
             idle_mask = 1. - F.one_hot(cur_f, N_FINGERS).float() * rearrange(is_stopped * lh_prep, 'b -> b 1')
             low_idle = (self.fb_clear_z_floor - lh_tips[:, 1:5, 2]).clamp(min = 0.) * idle_mask[:, 1:5]
             clear_pen = w.lh_idle_clear * reduce(low_idle, 'b f -> b', 'sum')
-            in_tune = ((dx < 0.0030) & (dy < 0.0080) & (stop_q_s >= STRING_STOP_THRESH)).float()
+            if differentiable:
+                in_tune = torch.exp(-(dx / 0.0032).square() - (dy / 0.0080).square()) * stop_hit
+            else:
+                in_tune = ((dx < 0.0030) & (dy < 0.0080) & (stop_q_s >= STRING_STOP_THRESH)).float()
         else:
             dists = safe_norm(einx.subtract('b f c, b c -> b f c', lh_tips[:, 1:5], tgt_stop_xyz))
             intone_rew = 3.0 * torch.exp(-dists.min(dim = 1).values / 0.032)
             clear_pen = 0.
-            in_tune = (stop_q_s >= STRING_STOP_THRESH).float()
+            in_tune = stop_hit
 
-        # Stopped notes need firm stop + precision; open strings need target string strictly un-stopped!
-        open_ok = (stop_q_s < 0.0016).float()
+        # Stopped notes need firm stop + precision; open strings need target string strictly un-stopped
+        open_ok = (1. - ((stop_q_s - 0.0010) / 0.0010).clamp(0., 1.)) if differentiable else (stop_q_s < 0.0016).float()
         lh_rew = (
             lh_prep * is_stopped * hit_boost * (w.stop_progress * stop_prog + w.stop_hit * stop_hit - w.overpress * stop_over)
             + lh_prep * (1. - is_stopped) * w.open_clear * (open_ok - 90. * (stop_q_s - 0.0014).clamp(min = 0.))
@@ -3007,7 +2909,7 @@ class ViolinSchedule(Module):
         wrong_stop = (q_stop * (1. - s_onehot) - 0.0014).clamp(min = 0.).sum(dim = 1)
         lh_wrong_pen = w.lh_wrong_str * 90. * wrong_stop
 
-        # --- 2. Right Hand (Arched-Bridge Single-String Bowing & Velocity) ---
+        # 2. Right Hand (Arched-Bridge Single-String Bowing & Velocity)
         grace_s = self.grace_string[step_c]
         has_grace = (grace_s >= 0).float()
         allowed_bow = (
@@ -3018,33 +2920,36 @@ class ViolinSchedule(Module):
 
         bow_q_s = batched_index_select(q_bow, cur_s, dim = 1)
         bow_prog = (bow_q_s / tgt_bow_depth).clamp(0., 1.)
-        bow_hit = ((bow_q_s >= BOW_CONTACT_THRESH) & (bow_q_s <= BOW_OVERPRESS_THRESH)).float()
+        if differentiable:
+            bow_hit = soft_step(bow_q_s - BOW_CONTACT_THRESH, 1800., True) * (1. - ((bow_q_s - BOW_OVERPRESS_THRESH) / 0.0020).clamp(0., 1.))
+        else:
+            bow_hit = ((bow_q_s >= BOW_CONTACT_THRESH) & (bow_q_s <= BOW_OVERPRESS_THRESH)).float()
         bow_over = (bow_q_s - self.overpress_bow).clamp(min = 0.) * 240.
 
-        # Signed bow velocity along bow tangent directly from rh_ty & rh_tz joint velocities!
-        # Match smooth S-curve turnaround: require Helmholtz speed in the stroke body, allow clean zero-crossing at endpoints
+        # Signed bow velocity along bow tangent directly from rh_ty & rh_tz joint velocities
         tgt_tang = self.bow_tangents[cur_s]                     # (B, 3)
         bow_vel = dq_hand[:, N_DOFS_1H + 1] * tgt_tang[:, 1] + dq_hand[:, N_DOFS_1H + 2] * tgt_tang[:, 2]
         stroke_sin = torch.sin(math.pi * self.note_phase[step_c].clamp(0.05, 0.95))
         dir_vel = (bow_sign * bow_vel).clamp(min = -0.25, max = self.target_bow_speed * 1.35)
         vel_rew = stroke_sin * (dir_vel / self.target_bow_speed).clamp(min = -0.5, max = 1.0)
-        bow_moving = ((bow_sign * bow_vel >= BOW_SPEED_THRESH) | (stroke_sin < 0.35)).float()
+        if differentiable:
+            bow_moving = torch.maximum(soft_step(bow_sign * bow_vel - BOW_SPEED_THRESH, 40., True), (stroke_sin < 0.35).float())
+        else:
+            bow_moving = ((bow_sign * bow_vel >= BOW_SPEED_THRESH) | (stroke_sin < 0.35)).float()
 
-        # Dense bow-plane alignment & exact normal contact-surface reach (eliminates zero-gradient contact cliff!)
+        # Dense bow-plane alignment & exact normal contact-surface reach (eliminates zero-gradient contact cliff)
         ang_cos = (bow_dir * tgt_tang).sum(dim = -1).clamp(0., 1.)
         ang_rew = torch.exp(-(1. - ang_cos) / 0.015)
         tgt_bow_xyz = batched_index_select(world_bows, cur_s, dim = 1)
         tgt_norm = self.bow_axes[cur_s]                         # inward arch normal (0, sin phi, -cos phi)
         radial_goal = (BOW_COL_RAD + BOW_HAIR_RAD) - tgt_bow_depth * active + 0.015 * (1. - active)
         contact_goal_xyz = tgt_bow_xyz - tgt_norm * rearrange(radial_goal, 'b -> b 1')
-        # Closest point on finite bow hair segment to contact_goal_xyz
         proj = ((contact_goal_xyz - bow_frog) * bow_dir).sum(dim = -1).clamp(0., BOW_HAIR_X1 - BOW_HAIR_X0)
         hair_closest = bow_frog + rearrange(proj, 'b -> b 1') * bow_dir
-        bow_dist_x = (hair_closest[:, 0] - contact_goal_xyz[:, 0]).abs()
-        bow_dist_n = ((hair_closest - contact_goal_xyz) * tgt_norm).sum(dim = -1).abs()
+        bow_dist_x = torch.sqrt((hair_closest[:, 0] - contact_goal_xyz[:, 0]).square() + 1e-8)
+        bow_dist_n = torch.sqrt(((hair_closest - contact_goal_xyz) * tgt_norm).sum(dim = -1).square() + 1e-8)
         sound_rew = 0.35 * torch.exp(-bow_dist_x / 0.014) + 0.65 * torch.exp(-bow_dist_n / 0.008)
-        # Penalize losing 5-finger bow grip (extreme passive rh_bow_pitch droop)
-        bow_flop_pen = 6.0 * (q_hand[:, N_VIOLIN_HAND_CTRL].abs() - 0.12).clamp(min = 0.)
+        bow_flop_pen = 6.0 * (torch.sqrt(q_hand[:, N_VIOLIN_HAND_CTRL].square() + 1e-8) - 0.12).clamp(min = 0.)
 
         rh_rew = (
             active * hit_boost * (w.bow_progress * bow_prog + w.bow_hit * bow_hit + w.bow_vel * vel_rew - w.overpress * bow_over)
@@ -3053,23 +2958,30 @@ class ViolinSchedule(Module):
             - bow_flop_pen
         )
 
-        # Proportional double-stop / adjacent-string bow graze penalty (matches Piano scale: ~3-10 for real graze!)
+        # Proportional double-stop / adjacent-string bow graze penalty (exact-zero below threshold -> zero BPTT phantom tail)
         non_target_bow = q_bow * (1. - allowed_bow)
+        graze_ind = (
+            ((non_target_bow - 0.0012) / (BOW_CONTACT_THRESH - 0.0012 + 0.0005)).clamp(0., 1.)
+            if differentiable else (non_target_bow >= BOW_CONTACT_THRESH).float()
+        )
         bow_graze_pen = extra_boost * w.bow_graze * (
             120. * (non_target_bow - 0.0012).clamp(min = 0.).sum(dim = 1)
-            + 0.45 * (non_target_bow >= BOW_CONTACT_THRESH).float().sum(dim = 1)
+            + 0.45 * graze_ind.sum(dim = 1)
         )
         # Release bow cleanly ONLY outside active + grace window so lifts aren't punished
+        rel_ind = (
+            ((q_bow - 0.0014) / (BOW_CONTACT_THRESH - 0.0014 + 0.0005)).clamp(0., 1.)
+            if differentiable else (q_bow >= BOW_CONTACT_THRESH).float()
+        )
         bow_rel_pen = (1. - active_or_grace) * w.bow_release * (
             100. * (q_bow - 0.0014).clamp(min = 0.).sum(dim = 1)
-            + 0.35 * (q_bow >= BOW_CONTACT_THRESH).float().sum(dim = 1)
+            + 0.35 * rel_ind.sum(dim = 1)
         )
 
-        # --- 3. Coupled Bimanual Harmony Bonus (in-tune LH + speaking single-string RH!) ---
+        # 3. Coupled Bimanual Harmony Bonus (in-tune LH + speaking single-string RH)
         pitch_ready = where(is_stopped > 0.5, in_tune, open_ok)
-        clean_single = (non_target_bow < BOW_CONTACT_THRESH).all(dim = 1).float()
+        clean_single = (1. - graze_ind).prod(dim = 1) if differentiable else (non_target_bow < BOW_CONTACT_THRESH).all(dim = 1).float()
         speaking_clean = active * pitch_ready * bow_hit * bow_moving * clean_single
-        # Penalize bowing a stopped note before left finger has stopped it cleanly (eliminates open-string chirps!)
         chirp_pen = active * is_stopped * bow_hit * (1. - pitch_ready) * extra_boost * 5.0
         harmony = hit_boost * w.harmony_bonus * speaking_clean
 
@@ -3078,6 +2990,8 @@ class ViolinSchedule(Module):
         reward_smooth = -w.smooth * ((action_cmd - prev_act) / self.act_half).square().mean(dim = 1)
 
         reward = lh_rew + rh_rew + harmony + reward_prior + reward_smooth - lh_wrong_pen - bow_graze_pen - bow_rel_pen - chirp_pen
+        if differentiable:
+            return reward, 0., 0., 0.
         hit_cnt = speaking_clean.sum().item()
         act_cnt = active.sum().item()
         extra_cnt = (
@@ -3278,41 +3192,11 @@ def evaluate_violin_in_sim(
     )
     return ViolinSimEvalResult(trace.qpos, trace.violin_q, phys_state, score, renders)
 
-class ViolinPPOTrainer:
-    """Parallel Metal GPU PPO trainer (x-ppo + mujoco_warp MLX) for Bimanual Shadow Hands Violin."""
-    nworld = 256
-    horizon = 56
-    lr = 4.5e-4
-    min_lr_frac = 0.30
-    adam_eps = 1e-5
-    ppo_epochs = 3
-    minibatch = 2048
-    gamma = 0.985
-    gae_lam = 0.95
-    eps_clip = 0.2
-    value_loss_coef = 0.5
-    max_grad_norm = 0.6
-    prior_weight = 0.04
-    ent_coef = 0.00015
-    prior_init_noise = 0.004
-    scratch_init_noise = 0.015
-    vel_noise_mult = 5.
-    min_event_weight = 0.25
-    select_best_in_sim = False
-    select_best_by_rew = False
-    eval_every = 8
-    log_every = 15
-    verbose = True
+class ViolinPPOTrainer(BasePPOTrainer):
+    """Parallel Metal GPU PPO trainer for Bimanual Shadow Hands Violin."""
     log_prefix = 'ViolinRL'
-    # bipartite embodiment x environment contact anticipation (He et al., 2026 + survival-rl)
-    use_contact_aux = False
-    contact_aux_weight = 0.20
-    contact_num_bins = 4
-    contact_bin_width = 5
-    contact_onset_only = True
-    contact_env_competitive = True
-    contact_aux_lr = 1e-3
-    contact_warmup_iters = 2
+    hit_log_label = 'clean'
+    err_log_label = 'err'
 
     def __init__(
         self,
@@ -3322,71 +3206,30 @@ class ViolinPPOTrainer:
         dr,
         edits = None,
         init_log_std = None,
+        supermimic_cotrainer = None,
         contact_head = None,
         seed = 0,
         **overrides
     ):
         apply_overrides(self, overrides)
-        torch.manual_seed(seed)
-        self.policy = policy
-        self.sched = sched
-        self.sim_center = sim_center
-        self.dr = dr
-        self.gen = make_generator(seed)
-        self.scratch_pose_2h = cat((VIOLIN_NEUTRAL_LH, VIOLIN_NEUTRAL_RH))
-
-        if exists(contact_head):
-            self.contact_head = contact_head
-        elif self.use_contact_aux:
-            with torch.random.fork_rng(devices = []):
-                torch.manual_seed(int(seed) + 7919)
-                self.contact_head = BipartiteContactHead(
-                    ctx_dim = policy.dim_hidden,
-                    spec = VIOLIN_CONTACT_SPEC,
-                    num_bins = self.contact_num_bins,
-                    bin_width = self.contact_bin_width,
-                    onset_only = self.contact_onset_only,
-                    env_competitive = self.contact_env_competitive,
-                    dim_action = policy.act_dim
-                ).to(policy.device)
-        else:
-            self.contact_head = None
-
-        if exists(init_log_std):
-            with torch.no_grad():
-                policy.log_std.fill_(init_log_std)
-
-        self.model = build_violin_model()
-        self.kin = ViolinKinematics(self.model)
-        self.engine = BatchedEngine(self.model, nworld = self.nworld)
-        self.asymmetric_critic = policy.critic_obs_dim == VIOLIN_CRITIC_OBS_DIM
-        assert policy.critic_obs_dim in (policy.obs_dim, VIOLIN_CRITIC_OBS_DIM), (
-            f'unsupported critic_obs_dim={policy.critic_obs_dim} (expected {policy.obs_dim} or {VIOLIN_CRITIC_OBS_DIM})'
+        model = build_violin_model()
+        self._setup_rl(
+            policy = policy, sched = sched, sim_center = sim_center, dr = dr,
+            model = model, kin = ViolinKinematics(model),
+            scratch_pose_2h = cat((VIOLIN_NEUTRAL_LH, VIOLIN_NEUTRAL_RH)),
+            contact_spec = VIOLIN_CONTACT_SPEC, critic_obs_dim = VIOLIN_CRITIC_OBS_DIM,
+            vision_fovy = VIOLIN_VISION_FOVY, edits = edits,
+            default_target_ang = sched.target_bow_depth, init_log_std = init_log_std,
+            supermimic_cotrainer = supermimic_cotrainer, contact_head = contact_head, seed = seed
         )
-        self.vis_rig = None
-        if policy.use_vision:
-            vc = policy.vision_config
-            self.vis_rig = ShadowVisionRig(
-                self.model, self.engine,
-                cameras = vc['cameras'], image_size = vc['image_size'],
-                fovy = default(vc['fovy'], VIOLIN_VISION_FOVY)
-            )
 
-        edit_cfg = default(edits, SimEditConfig(sched.n_events, default_target_ang = sched.target_bow_depth))
-        self.edit_tensors = edit_cfg.as_tensors('cpu')
-        self.actor_opt = torch.optim.Adam(list(policy.rl_actor_parameters()), lr = self.lr, eps = self.adam_eps)
-        self.critic_opt = torch.optim.Adam(list(policy.rl_critic_parameters()), lr = self.lr, eps = self.adam_eps)
-        self.contact_head_opt = (
-            torch.optim.AdamW(self.contact_head.parameters(), lr = self.contact_aux_lr, weight_decay = 1e-4)
-            if exists(self.contact_head) else None
-        )
-        self.planner_opt = (
-            torch.optim.AdamW(list(policy.planner_parameters()), lr = self.contact_aux_lr, weight_decay = 1e-4)
-            if policy.use_contact_plan else None
-        )
-        self._contact_steps = 0
-        weights = edit_cfg.event_sample_weight.double().clamp(min = self.min_event_weight)
-        self.event_probs = weights / weights.sum()
+    def _sample_world_params(self):
+        world_params = sample_violin_world_params(self.sim_center, self.dr, self.nworld, gen = self.gen)
+        apply_violin_world_params_to_engine(self.engine, self.model, world_params)
+        return world_params
+
+    def _eval_in_sim(self):
+        return evaluate_violin_in_sim(self.policy, self.sched, self.sim_center)
 
     def collect_rollout(self, world_params):
         w = self.nworld
@@ -3397,7 +3240,8 @@ class ViolinPPOTrainer:
         world_bows = _transform_violin_targets(self.sched.bow_pos_world, world_params)
         finger_bias = world_params['finger_bias']
         latency = world_params['latency']
-        sim_ctx = pack_violin_sim_context(world_params) if self.asymmetric_critic else None
+        record_wm = exists(self.cotrainer)
+        sim_ctx = pack_violin_sim_context(world_params) if (self.asymmetric_critic or record_wm) else None
 
         chosen = torch.multinomial(self.event_probs, w, replacement = True, generator = self.gen)
         step_cur = self.sched.event_start_steps[chosen].clamp(max = max(0, total_steps - horizon - 1))
@@ -3416,7 +3260,7 @@ class ViolinPPOTrainer:
 
         delay_buf = ActionDelayBuffer(a0, latency)
         prev_act = a0.clone()
-        steps_buf = []
+        steps_buf, wm_buf = [], []
         critic_obs_buf, vis_buf, env_buf, plan_buf = [], [], [], []
         emb_c_buf, env_c_buf, pair_c_buf = [], [], []
         hit_steps = active_steps = extra_steps = 0.
@@ -3464,6 +3308,9 @@ class ViolinPPOTrainer:
                 ctrl = violin_synergy_2h_to_ctrl_41(delayed_act, finger_bias_10 = finger_bias)
                 self.engine.step(ctrl = to_engine_ctrl(ctrl), substeps = SUBSTEPS)
                 next_state = _pack_violin_state(*(to_tensor(arr) for arr in self.engine.get_state()))
+
+                if record_wm:
+                    wm_buf.append((state, next_state, delayed_act, prev_act, step_cur))
 
                 if record_bipartite:
                     ec, vc, pc = self.sched.extract_bipartite_contacts(step_cur, next_state, world_params, self.kin)
@@ -3519,96 +3366,13 @@ class ViolinPPOTrainer:
             init_emb = init_emb,
             init_env = init_env
         )
-        return batch, hit_steps / max(1., active_steps), extra_steps / (w * horizon)
-
-    def ppo_update(self, batch):
-        warmup = self._contact_steps < self.contact_warmup_iters
-        stats = ppo_step_update(
-            self.policy, self.actor_opt, self.critic_opt, batch,
-            gamma = self.gamma, gae_lam = self.gae_lam,
-            ppo_epochs = self.ppo_epochs, minibatch = self.minibatch,
-            eps_clip = self.eps_clip, value_loss_coef = self.value_loss_coef,
-            ent_coef = self.ent_coef, max_grad_norm = self.max_grad_norm,
-            contact_head = self.contact_head, contact_head_opt = self.contact_head_opt,
-            contact_aux_weight = self.contact_aux_weight, contact_warmup = warmup,
-            planner_opt = self.planner_opt
-        )
-        if exists(self.contact_head):
-            self._contact_steps += 1
-        return stats
-
-    def train(self, iters = 65):
-        steps_per_iter = self.nworld * self.horizon
-        history = []
-        t_start = time.perf_counter()
-
-        best_key = None
-        best_state = None
-        if self.select_best_in_sim:
-            init_eval = evaluate_violin_in_sim(self.policy, self.sched, self.sim_center)
-            best_key = (init_eval.score_eval.wrong_notes, float('inf'))
-            best_state = copy.deepcopy(self.policy.state_dict())
-
-        for it in range(iters):
-            lr_now = cosine_anneal(self.lr, self.min_lr_frac * self.lr, it / max(1, iters - 1))
-            for opt in (self.actor_opt, self.critic_opt):
-                for group in opt.param_groups:
-                    group['lr'] = lr_now
-
-            world_params = sample_violin_world_params(self.sim_center, self.dr, self.nworld, gen = self.gen)
-            apply_violin_world_params_to_engine(self.engine, self.model, world_params)
-
-            batch, hit_rate, extra_rate = self.collect_rollout(world_params)
-            c_stats = self.ppo_update(batch)
-
-            elapsed = time.perf_counter() - t_start
-            mean_rew = batch.rew.mean().item()
-            row = dict(
-                iter = it + 1,
-                elapsed_s = elapsed,
-                steps = (it + 1) * steps_per_iter,
-                mean_rew = mean_rew,
-                hit_rate = hit_rate,
-                extra_rate = extra_rate,
-                std = self.policy.log_std.exp().mean().item()
+        wm_rollout = None
+        if record_wm:
+            wm_rollout = WorldModelRollout(
+                *(stack(col, dim = 1) for col in zip(*wm_buf)),
+                sim_ctx = sim_ctx, world_targets = (world_stops, world_bows), latency = latency
             )
-            if exists(c_stats):
-                row |= dict(
-                    contact_loss = round(c_stats.loss, 5),
-                    contact_emb_acc = round(c_stats.emb_acc, 4),
-                    contact_env_acc = round(c_stats.env_acc, 4),
-                    contact_where_acc = round(c_stats.where_acc, 4)
-                )
-            history.append(row)
-
-            if self.verbose and (divisible_by(it + 1, self.log_every) or it == 0 or it == iters - 1):
-                c_tag = (
-                    f' | c_l={c_stats.loss:.3f} emb={c_stats.emb_acc * 100:.0f}% whr={c_stats.where_acc * 100:.0f}%'
-                    if exists(c_stats) else ''
-                )
-                print(
-                    f"  [{self.log_prefix}] iter {it + 1:3d}/{iters} ({elapsed:5.1f}s) | "
-                    f"rew={mean_rew:+6.2f} | clean={hit_rate * 100:5.1f}% | "
-                    f"err={extra_rate * 100:4.2f}% | std={row['std']:.3f}{c_tag}",
-                    flush = True
-                )
-
-            if self.select_best_in_sim and (divisible_by(it + 1, self.eval_every) or it == iters - 1):
-                sim_eval = evaluate_violin_in_sim(self.policy, self.sched, self.sim_center)
-                cand_key = (sim_eval.score_eval.wrong_notes, -mean_rew)
-                if not exists(best_key) or cand_key < best_key:
-                    best_key = cand_key
-                    best_state = copy.deepcopy(self.policy.state_dict())
-            elif self.select_best_by_rew and it >= min(10, iters // 3):
-                cand_key = (-mean_rew,)
-                if not exists(best_key) or cand_key < best_key:
-                    best_key = cand_key
-                    best_state = copy.deepcopy(self.policy.state_dict())
-
-        if (self.select_best_in_sim or self.select_best_by_rew) and exists(best_state):
-            self.policy.load_state_dict(best_state)
-
-        return dict(history = history, total_sim_steps = iters * steps_per_iter, elapsed_s = time.perf_counter() - t_start)
+        return batch, wm_rollout, hit_steps / max(1., active_steps), extra_steps / (w * horizon)
 
 def train_violin_ppo(policy, sched, sim_center, dr, iters = 65, **kwargs):
     return ViolinPPOTrainer(policy, sched, sim_center, dr, **kwargs).train(iters = iters)

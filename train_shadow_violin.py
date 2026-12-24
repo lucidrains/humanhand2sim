@@ -10,14 +10,16 @@
 #     "librosa",
 #     "matplotlib",
 #     "mediapipe",
-#     "mlx",
+#     "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
 #     "mujoco>=3.12,<4",
-#     "mujoco-warp-lucidrains-fork[mlx]",
+#     "mujoco-warp-lucidrains-fork[mlx]; sys_platform == 'darwin' and platform_machine == 'arm64'",
+#     "mujoco-warp-lucidrains-fork; sys_platform != 'darwin' or platform_machine != 'arm64'",
 #     "numpy",
 #     "opencv-python-headless",
 #     "pillow",
 #     "pydantic-ai-slim[openai,huggingface]",
 #     "seaborn",
+#     "supermimic-pytorch>=0.5.0",
 #     "torch>=2.5",
 #     "torch-einops-utils>=0.2.10",
 #     "x-mlps-pytorch",
@@ -37,7 +39,7 @@ import cv2
 import fire
 import torch
 
-from humanhand2sim import BimanualShadowActorCritic, BipartiteContactHead, RealToSimAgent
+from humanhand2sim import BimanualShadowActorCritic, BipartiteContactHead, RealToSimAgent, SuperMimicCoTrainer
 from humanhand2sim.humanhand2sim import (
     CTRL_DT,
     N_ACT,
@@ -199,6 +201,8 @@ def train(
     stage2_iters = 65,
     stage3_iters = 65,
     realsim_model = 'mock:qwen2.5-72b',
+    use_supermimic = True,
+    supermimic_stop_frac = 0.65,
     use_vision = False,
     asymmetric_critic = False,
     critic_uses_vision = False,
@@ -273,6 +277,10 @@ def train(
     init_action = sched.event_init_a[0]
     realsim_agent = RealToSimAgent(model_spec = realsim_model)
     sysid = ViolinSysIDSolver(n_candidates = sysid_candidates, n_generations = sysid_generations)
+    cotrainer = (
+        SuperMimicCoTrainer.for_schedule(sched, stop_frac = supermimic_stop_frac)
+        if (use_supermimic and not use_vision and not use_contact_plan) else None
+    )
     critic_obs_dim = VIOLIN_CRITIC_OBS_DIM if asymmetric_critic else VIOLIN_OBS_DIM
 
     def make_policy(init_log_std = bc_log_std):
@@ -318,7 +326,8 @@ def train(
         f"LH={capture.lh_det_rate * 100:.1f}%, RH={capture.rh_det_rate * 100:.1f}%, "
         f"calib={calib.calib_score:.3f}, ceiling={sound_ideal.similarity * 100:.1f}%)\n"
         f"Real->Sim Agent: {realsim_agent.resolved_label} (mocked={realsim_agent.is_mocked}) | "
-        f"VisionSimba: {use_vision} | AsymCritic: {asymmetric_critic} ({critic_obs_dim}D) | Contact: {c_desc}",
+        f"VisionSimba: {use_vision} | AsymCritic: {asymmetric_critic} ({critic_obs_dim}D) | "
+        f"SuperMimic: {exists(cotrainer)} | Contact: {c_desc}",
         flush = True
     )
 
@@ -385,8 +394,9 @@ def train(
             nworld = nworld, horizon = ppo_horizon, iters = stage2_iters, lr = stage2_lr,
             ppo_epochs = ppo_epochs, prior_weight = stage2_prior, ent_coef = stage2_ent,
             init_log_std = stage2_log_std, select_best_by_rew = True,
-            contact_head = contact_head, contact_aux_weight = contact_aux_weight,
-            contact_aux_lr = contact_aux_lr, seed = seed + 1, log_prefix = 'Stage2-RL'
+            supermimic_cotrainer = cotrainer, contact_head = contact_head,
+            contact_aux_weight = contact_aux_weight, contact_aux_lr = contact_aux_lr,
+            seed = seed + 1, log_prefix = 'Stage2-RL'
         )
         sim_eval, report, gap, sound = eval_policy(
             policy, sched, nominal_params, 'T02', measure_gap = True,
@@ -439,15 +449,17 @@ def train(
                 seed = seed + 10 * r_idx
             )
             dr_round = spec['dr'].scaled(proposal.recommended_dr_scale, latency_choices = (next_params.action_latency,))
+            if exists(cotrainer):
+                cotrainer.clear_buffer()
 
             train_violin_ppo(
                 policy, sched, next_params, dr_round,
                 edits = next_edits, nworld = nworld, horizon = ppo_horizon,
                 iters = stage3_iters + spec['iters_offset'], lr = spec['lr'], ppo_epochs = ppo_epochs,
                 prior_weight = 0., ent_coef = spec['ent_coef'], init_log_std = spec['init_log_std'],
-                select_best_in_sim = True, contact_head = contact_head,
-                contact_aux_weight = contact_aux_weight, contact_aux_lr = contact_aux_lr,
-                contact_warmup_iters = 0,
+                select_best_in_sim = True, supermimic_cotrainer = cotrainer,
+                contact_head = contact_head, contact_aux_weight = contact_aux_weight,
+                contact_aux_lr = contact_aux_lr, contact_warmup_iters = 0,
                 seed = seed + 100 + r_idx, log_prefix = f'Stage3-R{r_idx}'
             )
             is_final = spec['name'] == 'T05'
@@ -582,6 +594,7 @@ def train(
         nworld_metal_gpu = nworld,
         use_vision = bool(use_vision),
         asymmetric_critic = bool(asymmetric_critic),
+        use_supermimic = bool(exists(cotrainer)),
         use_contact_aux = bool(use_contact_aux),
         use_contact_plan = bool(use_contact_plan),
         contact_config = dict(
@@ -612,6 +625,7 @@ def main(
     stage3_iters = 65,
     realsim_model = 'mock:qwen2.5-72b',
     list_realsim_models = False,
+    use_supermimic = True,
     use_vision = False,
     asymmetric_critic = False,
     use_contact_aux = False,
@@ -626,7 +640,7 @@ def main(
     train(
         data = data, out = out, nworld = nworld,
         stage2_iters = stage2_iters, stage3_iters = stage3_iters,
-        realsim_model = realsim_model, use_vision = use_vision,
+        realsim_model = realsim_model, use_supermimic = use_supermimic, use_vision = use_vision,
         asymmetric_critic = asymmetric_critic, use_contact_aux = use_contact_aux,
         use_contact_plan = use_contact_plan, resume = resume, seed = seed, **kwargs
     )

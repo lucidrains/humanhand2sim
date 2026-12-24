@@ -1,0 +1,70 @@
+{% extends "bimanual_shadow.xml.j2" %}
+
+{% block extra_assets %}
+    <material name="clarinet_grenadilla" specular="0.68" shininess="0.62" rgba="0.05 0.045 0.05 1"/>
+    <material name="clarinet_ebonite" specular="0.58" shininess="0.52" rgba="0.08 0.08 0.10 1"/>
+    <material name="clarinet_silver" specular="0.95" shininess="0.90" rgba="0.90 0.92 0.96 1"/>
+    <material name="clarinet_pad" specular="0.25" shininess="0.20" rgba="0.94 0.91 0.82 1"/>
+    <material name="clarinet_reed" specular="0.28" shininess="0.22" rgba="0.86 0.72 0.42 1"/>
+    <material name="clarinet_brass" specular="0.88" shininess="0.82" rgba="0.82 0.66 0.28 1"/>
+    <material name="clarinet_stand" specular="0.40" shininess="0.35" rgba="0.18 0.19 0.22 1"/>
+{% endblock %}
+
+{% block scene %}
+    <body name="clarinet_frame" pos="{{ clarinet_pos }}" quat="{{ clarinet_quat }}">
+      <!-- studio cradle stand & pneumatic embouchure manifold anchoring the Bb clarinet at ergonomic height -->
+      <geom name="cl_stand_base" type="box" pos="-0.020 0.000 -0.114" size="0.185 0.058 0.006" material="clarinet_stand" contype="0" conaffinity="0"/>
+      <geom name="cl_stand_post_l" type="capsule" fromto="-0.175 0.000 -0.110 -0.175 0.000 -0.016" size="0.008" material="clarinet_stand" contype="0" conaffinity="0"/>
+      <geom name="cl_stand_post_r" type="capsule" fromto=" 0.175 0.000 -0.110  0.175 0.000 -0.016" size="0.008" material="clarinet_stand" contype="0" conaffinity="0"/>
+      <geom name="cl_cradle_l" type="box" pos="-0.175 0.000 -0.016" size="0.010 0.018 0.005" material="clarinet_ebonite" contype="0" conaffinity="0"/>
+      <geom name="cl_cradle_r" type="box" pos=" 0.175 0.000 -0.016" size="0.010 0.018 0.005" material="clarinet_ebonite" contype="0" conaffinity="0"/>
+      <geom name="cl_air_manifold" type="cylinder" pos="-0.312 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0115 0.016" material="clarinet_brass" contype="0" conaffinity="0"/>
+      <geom name="cl_air_feed" type="capsule" fromto="-0.312 0.000 -0.010 -0.312 0.000 -0.108" size="0.005" material="clarinet_stand" contype="0" conaffinity="0"/>
+
+      <!-- ebonite mouthpiece, French cane reed & silver ligature -->
+      <geom name="cl_mouthpiece" type="capsule" fromto="-0.292 0.000 0.000 -0.220 0.000 0.000" size="0.0112" material="clarinet_ebonite" contype="0" conaffinity="0"/>
+      <geom name="cl_reed" type="box" pos="-0.268 0.000 0.0105" size="0.024 0.0055 0.0012" material="clarinet_reed" contype="0" conaffinity="0"/>
+      <geom name="cl_ligature_1" type="cylinder" pos="-0.252 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0124 0.0022" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_ligature_2" type="cylinder" pos="-0.238 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0124 0.0022" material="clarinet_silver" contype="0" conaffinity="0"/>
+
+      <!-- grenadilla wood barrel, upper joint, lower joint & flared bell with silver ferrules -->
+      <geom name="cl_barrel" type="capsule" fromto="-0.218 0.000 0.000 -0.168 0.000 0.000" size="0.0148" material="clarinet_grenadilla" contype="0" conaffinity="0"/>
+      <geom name="cl_ring_barrel_l" type="cylinder" pos="-0.216 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0156 0.0024" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_ring_barrel_r" type="cylinder" pos="-0.168 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0156 0.0024" material="clarinet_silver" contype="0" conaffinity="0"/>
+
+      <geom name="cl_upper_joint" type="capsule" fromto="-0.166 0.000 0.000 -0.004 0.000 0.000" size="0.0136" material="clarinet_grenadilla" contype="0" conaffinity="0"/>
+      <geom name="cl_ring_mid" type="cylinder" pos="-0.002 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0146 0.0028" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_lower_joint" type="capsule" fromto="0.000 0.000 0.000 0.192 0.000 0.000" size="0.0140" material="clarinet_grenadilla" contype="0" conaffinity="0"/>
+
+      <!-- stepped conical grenadilla bell flare + gleaming silver bell ring -->
+      <geom name="cl_bell_neck" type="capsule" fromto="0.192 0.000 0.000 0.228 0.000 0.000" size="0.0168" material="clarinet_grenadilla" contype="0" conaffinity="0"/>
+      <geom name="cl_bell_mid" type="capsule" fromto="0.228 0.000 0.000 0.258 0.000 0.000" size="0.0220" material="clarinet_grenadilla" contype="0" conaffinity="0"/>
+      <geom name="cl_bell_flare" type="cylinder" pos="0.268 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0285 0.014" material="clarinet_grenadilla" contype="0" conaffinity="0"/>
+      <geom name="cl_bell_ring" type="cylinder" pos="0.281 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0298 0.0025" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_bell_bore" type="cylinder" pos="0.2835 0.000 0.000" quat="0.707107 0 0.707107 0" size="0.0215 0.0012" material="clarinet_ebonite" contype="0" conaffinity="0"/>
+
+      <!-- Boehm silver keywork rods, posterior thumb/register bridge saddle & lower thumb rest -->
+      <geom name="cl_rod_upper_p" type="capsule" fromto="-0.155 0.0155 0.006 -0.015 0.0155 0.006" size="0.0016" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_rod_upper_n" type="capsule" fromto="-0.145 -0.0155 0.005 -0.015 -0.0155 0.005" size="0.0016" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_rod_lower_p" type="capsule" fromto="0.015 0.0160 0.006 0.160 0.0160 0.006" size="0.0016" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_rod_lower_n" type="capsule" fromto="0.015 -0.0160 0.005 0.155 -0.0160 0.005" size="0.0016" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_thumb_saddle" type="capsule" fromto="-0.146 0.0605 0.0155 -0.1295 0.0440 0.0155" size="0.0024" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_thumb_arm_1" type="capsule" fromto="-0.146 0.0605 0.0155 -0.146 0.014 0.006" size="0.0020" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_thumb_arm_2" type="capsule" fromto="-0.1295 0.0440 0.0155 -0.1295 0.014 0.006" size="0.0020" material="clarinet_silver" contype="0" conaffinity="0"/>
+      <geom name="cl_rh_thumb_rest" type="box" pos="0.030 -0.020 -0.006" size="0.009 0.006 0.003" material="clarinet_silver" contype="0" conaffinity="0"/>
+
+      <!-- 12 compliant Bb Boehm tone holes & keys (contacted by bimanual Shadow Hand fingertips, bitmask 2 <-> 1) -->
+      {% for k in keys %}
+      <body name="ckey_{{ k.idx }}" pos="{{ '%.5f %.5f %.5f'|format(k.x, k.y, k.z) }}">
+        <joint name="jc_{{ k.idx }}" type="slide" axis="0 0 -1" range="0 0.009" limited="true" stiffness="{{ '%.4f'|format(k.stiffness) }}" springref="{{ '%.5f'|format(k.springref) }}" damping="{{ '%.4f'|format(k.damping) }}"/>
+        {% if k.is_spatula %}
+        <geom name="gc_vis_{{ k.idx }}" type="box" pos="0 0 0.001" size="{{ '%.4f %.4f'|format(k.vis_rad, k.vis_rad * 0.72) }} 0.0022" material="clarinet_silver" group="0" contype="0" conaffinity="0" mass="0.001"/>
+        {% else %}
+        <geom name="gc_vis_ring_{{ k.idx }}" type="cylinder" pos="0 0 0.001" size="{{ '%.4f'|format(k.vis_rad) }} 0.0022" material="clarinet_silver" group="0" contype="0" conaffinity="0" mass="0.0007"/>
+        <geom name="gc_vis_hole_{{ k.idx }}" type="cylinder" pos="0 0 0.0020" size="{{ '%.4f'|format(k.vis_rad * 0.66) }} 0.0015" material="clarinet_ebonite" group="0" contype="0" conaffinity="0" mass="0.0003"/>
+        {% endif %}
+        <geom name="gc_col_{{ k.idx }}" type="capsule" fromto="0 {{ '%.4f'|format(-k.cap_hy) }} 0 0 {{ '%.4f'|format(k.cap_hy) }} 0" size="{{ '%.4f'|format(k.col_rad) }}" rgba="0 0 0 0" group="3" contype="2" conaffinity="1" mass="0.008" friction="0.25 0.01 0.01"/>
+      </body>
+      {% endfor %}
+    </body>
+{% endblock %}

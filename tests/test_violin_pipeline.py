@@ -1,3 +1,4 @@
+import math
 import subprocess
 import sys
 import pytest
@@ -12,9 +13,9 @@ from einops import rearrange, repeat
 from torch_einops_utils import uniform
 from torch_einops_utils.shape import assert_shape
 
-from humanhand2sim import RealToSimAgent, SignalJudge
+from humanhand2sim import BimanualShadowActorCritic, RealToSimAgent, SignalJudge, SuperMimicCoTrainer
 from humanhand2sim.humanhand2sim import (
-    N_HAND_DOFS,
+    N_ACT,
     PUBLIC_MODEL_PRESETS,
     SUBSTEPS,
     TEMPLATE_ENV,
@@ -35,17 +36,21 @@ from humanhand2sim.violin import (
     N_VIOLIN_STATE_HAND,
     STRING_BOW_ANGLES_DEG,
     STRING_STOP_THRESH,
+    VIOLIN_CRITIC_OBS_DIM,
     VIOLIN_HAND_DOF_START,
     VIOLIN_NEUTRAL_LH,
     VIOLIN_NEUTRAL_RH,
     VIOLIN_NOTE_TO_IDX,
+    VIOLIN_OBS_DIM,
     ViolinAudioJudge,
     ViolinDomainRandRange,
     ViolinHandIK,
     ViolinKinematics,
+    ViolinPPOTrainer,
     ViolinPhysicsParams,
     ViolinRealRobotEnv,
     ViolinSceneBuilder,
+    ViolinSchedule,
     ViolinSynthesizer,
     apply_violin_proposal_to_edits,
     apply_violin_world_params_to_engine,
@@ -107,7 +112,7 @@ def test_bimanual_violin_fk_matches_mujoco(violin_model):
 
     (fk_tips.sum() + fk_bow.sum()).backward()
     assert q_hand.grad is not None and torch.isfinite(q_hand.grad).all()
-    # Verify passive rh_bow_pitch DOF gradient flows to bow endpoints!
+    # Verify passive rh_bow_pitch DOF gradient flows to bow endpoints
     assert q_hand.grad[:, N_VIOLIN_HAND_CTRL].abs().mean().item() > 1e-2
 
     tip_ids_np = to_numpy(kin.tips_fk.tip_geom_ids)
@@ -162,7 +167,7 @@ def test_bimanual_violin_4string_mlx_vs_mujoco_c_contact_parity(violin_model):
         q_c = to_tensor(data_c.qpos)
         other_s = [k for k in range(N_STRINGS) if k != s_idx]
 
-        # Single-string selectivity on BOTH fingerboard stop and arched-bridge bowing!
+        # Single-string selectivity on BOTH fingerboard stop and arched-bridge bowing
         assert q_c[s_idx].item() >= STRING_STOP_THRESH
         assert q_c[other_s].max().item() < 0.0012
         assert q_c[N_STRINGS + s_idx].item() >= BOW_CONTACT_THRESH
@@ -235,7 +240,7 @@ def test_bimanual_violin_real_video_human2sim_and_audio_judge(violin_capture):
     ideal_eval = judge.evaluate_audio(audio_ideal)
     assert ideal_eval.error_count == 0 and ideal_eval.similarity > 0.85
 
-    # Verify pure-audio judge catches fretless intonation error (+55 cents off!) strictly from sound
+    # Verify pure-audio judge catches fretless intonation error (+55 cents off) strictly from sound
     bow_active = zeros((violin_capture.total_steps, N_STRINGS))
     freq_hz = repeat(torch.tensor([196., 293.66, 440., 659.25]), 's -> t s', t = violin_capture.total_steps).clone()
     bow_vel = zeros(violin_capture.total_steps)
@@ -361,11 +366,11 @@ def test_violin_anti_cheat_5finger_bow_hold_screech_and_causality(violin_model, 
     assert phys_stat['bow_active'].max().item() == 0.
     assert ViolinSynthesizer().synthesize_from_state(phys_stat).abs().max().item() == 0.
 
-    # 3. Schelleng overpress rosin screech: smashing bow > BOW_OVERPRESS_THRESH kills clean tone & fails pure-audio judge!
+    # 3. Schelleng overpress rosin screech: smashing bow > BOW_OVERPRESS_THRESH kills clean tone & fails pure-audio judge
     q_clean = q_stat.clone()
     q_clean[:, VIOLIN_HAND_DOF_START + 21] = torch.linspace(-0.08, 0.08, 40)  # smooth bow stroke along rh_ty (~0.20 m/s)
     q_smash = q_clean.clone()
-    q_smash[:, N_STRINGS + 2] = BOW_OVERPRESS_THRESH + 0.0028                 # 9.6 mm heavy smash!
+    q_smash[:, N_STRINGS + 2] = BOW_OVERPRESS_THRESH + 0.0028                 # 9.6 mm heavy smash
     phys_clean = extract_violin_physical_state(q_clean, kin = kin)
     phys_smash = extract_violin_physical_state(q_smash, kin = kin)
     assert phys_clean['screech'][:, 2].max().item() < 0.05
@@ -373,7 +378,7 @@ def test_violin_anti_cheat_5finger_bow_hold_screech_and_causality(violin_model, 
     assert len(extract_violin_note_events_from_state(phys_clean)) >= 1
     assert len(extract_violin_note_events_from_state(phys_smash)) == 0
 
-    # Verify ViolinAudioJudge rejects screechy overpressed bowing strictly from audio!
+    # Verify ViolinAudioJudge rejects screechy overpressed bowing strictly from audio
     aud = violin_capture.signals['audio']
     judge = ViolinAudioJudge(aud['cqt_real_34'], aud['audio_wav'], violin_capture.extracted_events, sr = aud['sr'])
     synth = ViolinSynthesizer(sample_rate = aud['sr'])
@@ -392,7 +397,7 @@ def test_violin_anti_cheat_5finger_bow_hold_screech_and_causality(violin_model, 
     ))
     assert ev_screech.f1 < 0.15 and ev_screech.error_count > 100 and ev_screech.similarity < 0.60
 
-    # 4. Strict 100% causality (zero future lookahead in extract_violin_physical_state!)
+    # 4. Strict 100% causality (zero future lookahead in extract_violin_physical_state)
     q_future = q_clean.clone()
     q_future[20:, :N_VIOLIN_DOFS] = 0.009
     q_future[20:, VIOLIN_HAND_DOF_START:] += 0.15
@@ -439,4 +444,28 @@ def test_general_audio_reconstruction_judge_and_custom_instrument():
     onsets, cqt_mat, mean_cents = transcriber(cello_wav, sr, total_steps = 100, n_bins = cello_n_bins, midi_base = cello_midi_base)
     assert cqt_mat.shape == (cello_n_bins, 100)
     assert len(onsets) >= 4 and mean_cents < 15.
+
+def test_violin_supermimic_cotrainer(violin_capture):
+    short_steps = 40
+    short_events = [ev for ev in violin_capture.extracted_events if ev.start_step < short_steps - 4][:3]
+    sched = ViolinSchedule(
+        short_events, violin_capture.note_stop_pos, violin_capture.bow_pos_world,
+        violin_capture.a_retarget[:short_steps], short_steps, use_human_prior = True
+    )
+    policy = BimanualShadowActorCritic(
+        obs_dim = VIOLIN_OBS_DIM, critic_obs_dim = VIOLIN_CRITIC_OBS_DIM, act_dim = N_ACT, hidden = 64
+    )
+    cotrainer = SuperMimicCoTrainer.for_schedule(
+        sched, num_members = 2, wm_hiddens = (64, 64), wm_horizon = 4, wm_updates = 2, wm_warmup_updates = 2,
+        wm_batch_size = 16, wm_loss_gate = 10., bptt_horizon = 4, bptt_updates = 2, bptt_batch_size = 16,
+        warmup_iters = 0, stop_frac = 1.
+    )
+    trainer = ViolinPPOTrainer(
+        policy, sched, ViolinPhysicsParams(), ViolinDomainRandRange(violin_dx = 0.002, violin_dy = 0.002),
+        nworld = 8, horizon = 12, ppo_epochs = 1, minibatch = 32,
+        supermimic_cotrainer = cotrainer, verbose = False, seed = 11
+    )
+    res = trainer.train(iters = 2)
+    assert all(row['bptt_active'] for row in res['history'])
+    assert all(math.isfinite(row['wm_loss']) and math.isfinite(row['bptt_cos']) for row in res['history'])
 

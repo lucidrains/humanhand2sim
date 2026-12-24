@@ -56,6 +56,16 @@ Handel — *Music for the Royal Fireworks: La Réjouissance*
 $ uv run train_shadow_clarinet.py
 ```
 
+### Classical Guitar
+
+J.S. Bach — *Bourrée in B minor (BWV 1002)*
+
+<a href="./assets/guitar_human2sim_3panel_audio.mp4"><img src="./assets/guitar_human2sim_3panel_audio.webp" width="720px"></img></a>
+
+```bash
+$ uv run train_shadow_guitar.py
+```
+
 ## Citations
 
 ```bibtex
@@ -75,5 +85,32 @@ $ uv run train_shadow_clarinet.py
                Koltun, Vladlen and Hutter, Marco},
     journal = {arXiv preprint arXiv:2610.31608},
     year    = {2026}
+}
+```
+
+```bibtex
+@misc{liao2026supermimicscalinghumanoidwholebody,
+    title   = {SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model},
+    author  = {Qiayuan Liao and Yiyang Shao and Junfeng Long and Kevin Zakka and Roberto Horowitz and Pieter Abbeel and Koushil Sreenath},
+    year    = {2026},
+    eprint  = {2610.28480},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2610.28480},
+}
+```
+
+```bibtex
+@inproceedings{vanhasselt2016popart,
+    title     = {Learning values across many orders of magnitude},
+    author    = {Hado van Hasselt and Arthur Guez and Matteo Hessel and Volodymyr Mnih and David Silver},
+    booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+    volume    = {29},
+    pages     = {4287--4295},
+    year      = {2016},
+    eprint    = {1602.07714},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url       = {https://arxiv.org/abs/1602.07714},
 }
 ```

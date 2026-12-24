@@ -56,7 +56,18 @@ def test_actor_critic_latents_match_forward_and_preserve_state_dict():
     assert torch.allclose(val1, val2, atol = 1e-6)
     assert torch.allclose(ent1, ent2, atol = 1e-6)
     assert torch.allclose(policy.actor_mean(obs), torch.tanh(policy.actor_net.layers[-1](ah)), atol = 1e-6)
-    assert torch.allclose(policy.value(obs), policy.critic_net.layers[-1](ch).squeeze(-1), atol = 1e-6)
+    expected_val = policy.popart(ch) if policy.popart is not None else policy.critic_net.layers[-1](ch).squeeze(-1)
+    assert torch.allclose(policy.value(obs), expected_val, atol = 1e-6)
+
+    # verify supermimic_pytorch.PopArt output preservation & legacy checkpoint migration
+    val_before = policy.value(obs).clone()
+    policy.popart.update_stats(torch.randn(64) * 500. + 1500.)
+    assert torch.allclose(policy.value(obs), val_before, rtol = 1e-4, atol = 1e-3)
+
+    legacy = BimanualShadowActorCritic(obs_dim = 64, act_dim = 12, hidden = 48, use_popart = False)
+    migrated = BimanualShadowActorCritic(obs_dim = 64, act_dim = 12, hidden = 48, use_popart = True)
+    migrated.load_state_dict(legacy.state_dict())
+    assert torch.allclose(migrated.value(obs), legacy.value(obs), atol = 1e-6)
 
 
 def test_bipartite_contact_targets_right_censoring_done_and_onset():
@@ -74,7 +85,7 @@ def test_bipartite_contact_targets_right_censoring_done_and_onset():
     emb_c[0, 0:3, 0] = 1.
     emb_c[0, 9, 0] = 1.; env_c[0, 9, 2] = 1.; pair_c[0, 9, 0, 2] = 1.
 
-    # World 1: episode ends early at t=5; post-done contact at t=10 must be masked out!
+    # World 1: episode ends early at t=5; post-done contact at t=10 must be masked out
     dones[1, 5] = 1.
     emb_c[1, 5, 1] = 1.; env_c[1, 5, 1] = 1.; pair_c[1, 5, 1, 1] = 1.
     emb_c[1, 10, 0] = 1.; env_c[1, 10, 0] = 1.; pair_c[1, 10, 0, 0] = 1.
@@ -88,10 +99,10 @@ def test_bipartite_contact_targets_right_censoring_done_and_onset():
     assert tgts['where_pairs'][0, 0, 2].item() == 1. and tgts['where_mask'][0, 0].item()
     assert tgts['emb_reach'][0, 1].item() == -1 and tgts['where_mask'][0, 1].item()
 
-    # World 1, t=0 (flat 16): emb 0 post-done contact masked -> censored (cutoff=1), where_mask=False!
+    # World 1, t=0 (flat 16): emb 0 post-done contact masked -> censored (cutoff=1), where_mask=False
     assert tgts['emb_reach'][16, 0].item() == -1 and tgts['emb_cutoff'][16, 0].item() == 1
     assert not tgts['where_mask'][16, 0].item()
-    # World 1, t=0: emb 1 hits at terminal step 5 (bin 1) on env 1 -> valid!
+    # World 1, t=0: emb 1 hits at terminal step 5 (bin 1) on env 1 -> valid
     assert tgts['emb_reach'][16, 1].item() == 1 and tgts['where_pairs'][16, 1, 1].item() == 1.
     assert tgts['where_mask'][16, 1].item()
 

@@ -1,0 +1,91 @@
+{% extends "bimanual_shadow.xml.j2" %}
+
+{% block extra_assets %}
+    <material name="guitar_cedar" specular="0.48" shininess="0.45" rgba="0.72 0.42 0.16 1"/>
+    <material name="guitar_rosewood" specular="0.56" shininess="0.52" rgba="0.24 0.10 0.05 1"/>
+    <material name="guitar_ebony" specular="0.45" shininess="0.40" rgba="0.06 0.055 0.06 1"/>
+    <material name="guitar_mahogany" specular="0.42" shininess="0.38" rgba="0.44 0.20 0.08 1"/>
+    <material name="guitar_ivory" specular="0.35" shininess="0.30" rgba="0.95 0.92 0.84 1"/>
+    <material name="guitar_rosette_gold" specular="0.62" shininess="0.55" rgba="0.82 0.62 0.24 1"/>
+    <material name="guitar_rosette_red" specular="0.32" shininess="0.28" rgba="0.58 0.14 0.09 1"/>
+    <material name="guitar_hole" specular="0.05" shininess="0.05" rgba="0.025 0.02 0.02 1"/>
+    <material name="guitar_fret" specular="0.92" shininess="0.88" rgba="0.88 0.90 0.94 1"/>
+    <material name="guitar_gold" specular="0.90" shininess="0.85" rgba="0.86 0.70 0.28 1"/>
+    <material name="guitar_bass_str" specular="0.88" shininess="0.82" rgba="0.84 0.85 0.88 1"/>
+    <material name="guitar_treble_str" specular="0.52" shininess="0.48" rgba="0.95 0.93 0.86 1"/>
+    <material name="guitar_stand" specular="0.40" shininess="0.35" rgba="0.18 0.19 0.22 1"/>
+{% endblock %}
+
+{% block scene %}
+    <body name="guitar_frame" pos="{{ guitar_pos }}" quat="{{ guitar_quat }}">
+      <!-- studio cradle stand anchoring the concert classical guitar at ergonomic playing height -->
+      <geom name="gtr_stand_base" type="box" pos="-0.060 0.000 -0.114" size="0.210 0.080 0.006" material="guitar_stand" contype="0" conaffinity="0"/>
+      <geom name="gtr_stand_post_b" type="capsule" fromto="-0.210 0.000 -0.110 -0.210 0.000 -0.048" size="0.011" material="guitar_stand" contype="0" conaffinity="0"/>
+      <geom name="gtr_stand_post_n" type="capsule" fromto=" 0.145 0.000 -0.110  0.145 0.000 -0.008" size="0.009" material="guitar_stand" contype="0" conaffinity="0"/>
+      <geom name="gtr_neck_cradle" type="box" pos="0.145 0.000 -0.006" size="0.016 0.036 0.006" material="guitar_ebony" contype="0" conaffinity="0"/>
+
+      <!-- concert classical guitar figure-8 soundbox: cedar top, rosewood ribs/back & ivory binding -->
+      <geom name="gtr_lower_back" type="cylinder" pos="-0.232 0.000 -0.0260" size="0.136 0.036" material="guitar_rosewood" contype="0" conaffinity="0"/>
+      <geom name="gtr_waist_back" type="box" pos="-0.125 0.000 -0.0264" size="0.080 0.092 0.035" material="guitar_rosewood" contype="0" conaffinity="0"/>
+      <geom name="gtr_upper_back" type="cylinder" pos="-0.046 0.000 -0.0262" size="0.104 0.036" material="guitar_rosewood" contype="0" conaffinity="0"/>
+      <geom name="gtr_lower_top" type="cylinder" pos="-0.232 0.000 0.0112" size="0.132 0.003" material="guitar_cedar" contype="0" conaffinity="0"/>
+      <geom name="gtr_waist_top" type="box" pos="-0.125 0.000 0.0108" size="0.080 0.088 0.003" material="guitar_cedar" contype="0" conaffinity="0"/>
+      <geom name="gtr_upper_top" type="cylinder" pos="-0.046 0.000 0.0110" size="0.100 0.003" material="guitar_cedar" contype="0" conaffinity="0"/>
+
+      <!-- Spanish mosaic rosette & dark circular soundhole cavity -->
+      <geom name="gtr_rosette_outer" type="cylinder" pos="{{ '%.4f'|format(soundhole_x) }} 0.000 0.0141" size="0.052 0.0006" material="guitar_rosewood" contype="0" conaffinity="0"/>
+      <geom name="gtr_rosette_gold" type="cylinder" pos="{{ '%.4f'|format(soundhole_x) }} 0.000 0.0143" size="0.049 0.0006" material="guitar_rosette_gold" contype="0" conaffinity="0"/>
+      <geom name="gtr_rosette_red" type="cylinder" pos="{{ '%.4f'|format(soundhole_x) }} 0.000 0.0145" size="0.046 0.0006" material="guitar_rosette_red" contype="0" conaffinity="0"/>
+      <geom name="gtr_soundhole" type="cylinder" pos="{{ '%.4f'|format(soundhole_x) }} 0.000 0.0148" size="0.042 0.0007" material="guitar_hole" contype="0" conaffinity="0"/>
+
+      <!-- rosewood tie-block classical bridge & ivory bone saddle -->
+      <geom name="gtr_bridge_wings" type="box" pos="{{ '%.4f'|format(bridge_x - 0.006) }} 0.000 0.0175" size="0.014 0.072 0.0035" material="guitar_rosewood" contype="0" conaffinity="0"/>
+      <geom name="gtr_bridge_tie" type="box" pos="{{ '%.4f'|format(bridge_x - 0.009) }} 0.000 0.0205" size="0.008 0.046 0.0045" material="guitar_rosewood" contype="0" conaffinity="0"/>
+      <geom name="gtr_saddle" type="box" pos="{{ '%.4f'|format(bridge_x) }} 0.000 0.0238" size="0.0018 0.044 0.0032" material="guitar_ivory" contype="0" conaffinity="0"/>
+
+      <!-- ebony fingerboard, mahogany neck, ivory nut & 19 acoustic silver fretwires -->
+      <geom name="gtr_fingerboard" type="box" pos="{{ '%.5f'|format(fb_center_x) }} 0.000 {{ '%.5f'|format(fb_surface_z - 0.0045) }}" size="{{ '%.5f'|format(fb_half_len) }} 0.044 0.0045" material="guitar_ebony" contype="0" conaffinity="0"/>
+      <!-- solid ebony fretboard backing & soundboard pluck floor to prevent fingertips from tunneling under strings -->
+      <geom name="gtr_fb_col" type="box" pos="{{ '%.5f'|format(fb_center_x) }} 0.000 0.0202" size="{{ '%.5f'|format(fb_half_len + 0.010) }} 0.055 0.0040" rgba="0 0 0 0" group="3" contype="2" conaffinity="1" friction="0.25 0.01 0.01"/>
+      <geom name="gtr_sb_col" type="box" pos="{{ '%.5f'|format(pluck_center_x) }} 0.000 0.0198" size="{{ '%.5f'|format(pluck_half_len + 0.020) }} 0.065 0.0040" rgba="0 0 0 0" group="3" contype="4" conaffinity="8" friction="0.15 0.01 0.01"/>
+      <geom name="gtr_neck" type="box" pos="{{ '%.5f'|format(fb_center_x + 0.030) }} 0.000 {{ '%.5f'|format(fb_surface_z - 0.014) }}" size="{{ '%.5f'|format(fb_half_len - 0.022) }} 0.034 0.007" material="guitar_mahogany" contype="0" conaffinity="0"/>
+      <geom name="gtr_nut" type="box" pos="{{ '%.5f'|format(nut_x + 0.0025) }} 0.000 {{ '%.5f'|format(fb_surface_z + 0.0022) }}" size="0.0025 0.044 0.0032" material="guitar_ivory" contype="0" conaffinity="0"/>
+      {% for f in frets %}
+      <geom name="gtr_fret_{{ f.idx }}" type="capsule" fromto="{{ '%.5f'|format(f.x) }} -0.043 {{ '%.5f'|format(fb_surface_z + 0.0006) }} {{ '%.5f'|format(f.x) }} 0.043 {{ '%.5f'|format(fb_surface_z + 0.0006) }}" size="0.0010" material="guitar_fret" contype="0" conaffinity="0"/>
+      {% endfor %}
+
+      <!-- slotted rosewood classical headstock, string rollers & 6 gold-pearl tuning machines -->
+      <geom name="gtr_head_plate" type="box" pos="{{ '%.4f'|format(nut_x + 0.062) }} 0.000 {{ '%.4f'|format(fb_surface_z - 0.009) }}" size="0.056 0.036 0.006" material="guitar_rosewood" contype="0" conaffinity="0"/>
+      <geom name="gtr_head_slot_l" type="box" pos="{{ '%.4f'|format(nut_x + 0.058) }} 0.016 {{ '%.4f'|format(fb_surface_z - 0.006) }}" size="0.036 0.007 0.005" material="guitar_hole" contype="0" conaffinity="0"/>
+      <geom name="gtr_head_slot_r" type="box" pos="{{ '%.4f'|format(nut_x + 0.058) }} -0.016 {{ '%.4f'|format(fb_surface_z - 0.006) }}" size="0.036 0.007 0.005" material="guitar_hole" contype="0" conaffinity="0"/>
+      {% for p_i in range(3) %}
+      <geom name="gtr_roller_l_{{ p_i }}" type="cylinder" pos="{{ '%.4f'|format(nut_x + 0.034 + p_i * 0.025) }} 0.016 {{ '%.4f'|format(fb_surface_z - 0.006) }}" quat="0.707107 0.707107 0 0" size="0.0038 0.008" material="guitar_ivory" contype="0" conaffinity="0"/>
+      <geom name="gtr_roller_r_{{ p_i }}" type="cylinder" pos="{{ '%.4f'|format(nut_x + 0.034 + p_i * 0.025) }} -0.016 {{ '%.4f'|format(fb_surface_z - 0.006) }}" quat="0.707107 0.707107 0 0" size="0.0038 0.008" material="guitar_ivory" contype="0" conaffinity="0"/>
+      <geom name="gtr_tuner_l_{{ p_i }}" type="capsule" fromto="{{ '%.4f'|format(nut_x + 0.034 + p_i * 0.025) }} 0.036 {{ '%.4f'|format(fb_surface_z - 0.010) }} {{ '%.4f'|format(nut_x + 0.034 + p_i * 0.025) }} 0.052 {{ '%.4f'|format(fb_surface_z - 0.010) }}" size="0.0035" material="guitar_gold" contype="0" conaffinity="0"/>
+      <geom name="gtr_tuner_r_{{ p_i }}" type="capsule" fromto="{{ '%.4f'|format(nut_x + 0.034 + p_i * 0.025) }} -0.036 {{ '%.4f'|format(fb_surface_z - 0.010) }} {{ '%.4f'|format(nut_x + 0.034 + p_i * 0.025) }} -0.052 {{ '%.4f'|format(fb_surface_z - 0.010) }}" size="0.0035" material="guitar_gold" contype="0" conaffinity="0"/>
+      {% endfor %}
+
+      <!-- 6 full-length visual strings (E2, A2, D3 silver-wound bass + G3, B3, E4 nylon treble) -->
+      {% for s in strings %}
+      <geom name="gtr_str_vis_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(bridge_x) }} {{ '%.5f'|format(s.y) }} {{ '%.5f'|format(s.z) }} {{ '%.5f'|format(nut_x) }} {{ '%.5f'|format(s.y) }} {{ '%.5f'|format(s.z) }}" size="{{ '%.5f'|format(s.vis_rad) }}" material="{{ s.material }}" contype="0" conaffinity="0"/>
+      {% endfor %}
+
+      <!-- 6 compliant fingerboard fret-stop rails (contacted by Left Shadow Hand fingertips, bitmask 2 <-> 1) -->
+      {% for s in strings %}
+      <body name="str_fret_{{ s.idx }}" pos="{{ '%.5f %.5f %.5f'|format(fb_center_x, s.y, s.z) }}">
+        <joint name="j_fret_{{ s.idx }}" type="slide" axis="0 0 -1" range="0 0.012" limited="true" stiffness="{{ '%.4f'|format(s.fret_stiffness) }}" springref="{{ '%.5f'|format(s.fret_springref) }}" damping="{{ '%.4f'|format(s.fret_damping) }}"/>
+        <geom name="g_fret_vis_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(-fb_half_len + 0.005) }} 0 0 {{ '%.5f'|format(fb_half_len - 0.005) }} 0 0" size="{{ '%.5f'|format(s.vis_rad) }}" material="{{ s.material }}" group="0" contype="0" conaffinity="0" mass="0.001"/>
+        <geom name="g_fret_col_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(-fb_half_len + 0.005) }} 0 0 {{ '%.5f'|format(fb_half_len - 0.005) }} 0 0" size="{{ '%.5f'|format(s.fret_col_rad) }}" rgba="0 0 0 0" group="3" contype="2" conaffinity="1" mass="0.014" friction="0.65 0.02 0.02"/>
+      </body>
+      {% endfor %}
+
+      <!-- 6 compliant soundhole p-i-m-a pluck rails (contacted by Right Shadow Hand fingertips, bitmask 4 <-> 8) -->
+      {% for s in strings %}
+      <body name="str_pluck_{{ s.idx }}" pos="{{ '%.5f %.5f %.5f'|format(pluck_center_x, s.y, s.z) }}">
+        <joint name="j_pluck_{{ s.idx }}" type="slide" axis="0 0 -1" range="0 0.012" limited="true" stiffness="{{ '%.4f'|format(s.pluck_stiffness) }}" springref="{{ '%.5f'|format(s.pluck_springref) }}" damping="{{ '%.4f'|format(s.pluck_damping) }}"/>
+        <geom name="g_pluck_vis_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(-pluck_half_len) }} 0 0 {{ '%.5f'|format(pluck_half_len) }} 0 0" size="{{ '%.5f'|format(s.vis_rad) }}" material="{{ s.material }}" group="0" contype="0" conaffinity="0" mass="0.001"/>
+        <geom name="g_pluck_col_{{ s.idx }}" type="capsule" fromto="{{ '%.5f'|format(-pluck_half_len) }} 0 0 {{ '%.5f'|format(pluck_half_len) }} 0 0" size="{{ '%.5f'|format(s.pluck_col_rad) }}" rgba="0 0 0 0" group="3" contype="4" conaffinity="8" mass="0.012" friction="0.40 0.02 0.02"/>
+      </body>
+      {% endfor %}
+    </body>
+{% endblock %}
